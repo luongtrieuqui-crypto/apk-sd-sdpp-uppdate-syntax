@@ -16,8 +16,8 @@ android {
     applicationId = "com.example.sdide.projectmini"
     minSdk = 24
     targetSdk = 36
-    versionCode = 9
-    versionName = "9.0-multilang"
+    versionCode = 10
+    versionName = "10.0-sdpp-v11"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -16,6 +16,12 @@ import com.example.sdide.engine.DiagnosticSeverity
 import com.example.sdide.engine.DrawRectCmd
 import com.example.sdide.engine.SdDiagnostic
 import com.example.sdide.engine.SdIdeEngine
+import com.example.sdide.engine.SdMAssembler
+import com.example.sdide.engine.SdMRuntimeException
+import com.example.sdide.engine.SdMVirtualMachine
+import com.example.sdide.engine.SdMEAssembler
+import com.example.sdide.engine.SdMERuntimeException
+import com.example.sdide.engine.SdMEVirtualMachine
 import com.example.sdide.engine.SdMachineTarget
 import com.example.sdide.engine.SdRegisterNames
 import com.example.sdide.engine.StdinProvider
@@ -211,12 +217,19 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
         canRedo = canRedo,
       )
     }
+    runStaticCheck()
   }
 
   fun createNewFile(rawName: String) {
     val clean = rawName.trim()
     if (clean.isEmpty()) return
-    val finalName = if (clean.endsWith(".sd") || clean.endsWith(".sdpp") || clean.endsWith(".sdall")) {
+    val finalName = if (
+      clean.endsWith(".sd", ignoreCase = true) ||
+      clean.endsWith(".sdpp", ignoreCase = true) ||
+      clean.endsWith(".sdall", ignoreCase = true) ||
+      clean.endsWith(".sdm", ignoreCase = true) ||
+      clean.endsWith(".sdme", ignoreCase = true)
+    ) {
       clean
     } else {
       "$clean.sd"
@@ -229,6 +242,8 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
     val template = when {
       finalName.endsWith(".sdpp") -> "ssta {\n    imp*ioprt.$\n    ids.pri: \"Xin chao Sd++!\" $\n    ref*0 $:\n} ##\n"
       finalName.endsWith(".sdall") -> "start ssta {\n    imp*ioprt.$\n    ids.pri: \"Ngan 1\" $\n} ##\n;\non imp*ioprt.ed\nsta(main){\n    iid: sta(pri) => \"Ngan 2\" ed\n    iid: ref* 0 ed\n}\n"
+      finalName.endsWith(".sdm", ignoreCase = true) -> "sta main\n*m\nmv r1,55\npt r1\nhl\n:&\ned\n"
+      finalName.endsWith(".sdme", ignoreCase = true) -> "sta main\n*m\nmv r1,55\npt r1\nhl\n:&\ned\n"
       else -> "\\\\ Thu vien / tep moi: $finalName \\\\\n"
     }
     val updated = st.files.toMutableMap()
@@ -444,6 +459,41 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
 
   fun runStaticCheck() {
     val st = _uiState.value
+    val machineFile = listOf(st.activeFile, st.entryFile).firstOrNull {
+      it.endsWith(".sdm", ignoreCase = true) || it.endsWith(".sdme", ignoreCase = true)
+    }
+    val checkFile = machineFile ?: st.entryFile
+    val isMachineFile = machineFile != null
+    if (isMachineFile) {
+      val source = st.files[checkFile].orEmpty()
+      val error = if (checkFile.endsWith(".sdme", ignoreCase = true)) {
+        SdMEAssembler.assemble(source).error
+      } else {
+        SdMAssembler.assemble(source).error
+      }
+      val match = error?.let { Regex("""^Dòng (\d+): (.*)$""").matchEntire(it) }
+      val diagnostics = error?.let {
+        listOf(
+          SdDiagnostic(
+            code = "E601",
+            phase = 2,
+            line = match?.groupValues?.get(1)?.toIntOrNull() ?: 1,
+            col = 1,
+            fileName = checkFile,
+            message = match?.groupValues?.get(2) ?: it,
+          )
+        )
+      }.orEmpty()
+      _uiState.update {
+        it.copy(
+          diagnostics = diagnostics,
+          cSourceCode = null,
+          cExportIssue = null,
+          foreignSources = emptyMap(),
+        )
+      }
+      return
+    }
     val res = SdIdeEngine.compileAndCheck(st.entryFile, st.files)
     _uiState.update {
       it.copy(
@@ -568,8 +618,15 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
       stopExecution()
     }
     val st = _uiState.value
-    val entryFile = st.entryFile
+    val activeMachineFile = st.activeFile.takeIf {
+      it.endsWith(".sdm", ignoreCase = true) || it.endsWith(".sdme", ignoreCase = true)
+    }
+    val entryFile = activeMachineFile ?: st.entryFile
     val projectFilesSnapshot = HashMap(st.files)
+    if (entryFile.endsWith(".sdm", ignoreCase = true) || entryFile.endsWith(".sdme", ignoreCase = true)) {
+      runMachineProgram(entryFile, projectFilesSnapshot, startInDebugStep)
+      return
+    }
     val initialStdinLines = st.stdinText
       .split('\n')
       .map { it.trimEnd('\r') }
@@ -688,6 +745,122 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
       }
     }
   }
+
+  private fun runMachineProgram(
+    entryFile: String,
+    projectFiles: Map<String, String>,
+    requestedDebugStep: Boolean,
+  ) {
+    val source = projectFiles[entryFile].orEmpty()
+    _uiState.update {
+      it.copy(
+        isRunning = true,
+        isPausedInDebug = false,
+        debugLine = null,
+        waitingForStdinPrompt = null,
+        consoleOutput = "",
+        lastExitCode = null,
+        lastRunSucceeded = null,
+        debugSnapshot = null,
+        drawCommands = emptyList(),
+        activeTab = WorkbenchTab.CONSOLE,
+      )
+    }
+    runJob = viewModelScope.launch(Dispatchers.IO) {
+      val isSdme = entryFile.endsWith(".sdme", ignoreCase = true)
+      val report = if (isSdme) {
+        val assembly = SdMEAssembler.assemble(source)
+        val program = assembly.program
+        if (program == null) {
+          MachineRunReport(assembly.error ?: "Không hợp dịch được chương trình SdM-E.", false)
+        } else {
+          try {
+            val result = SdMEVirtualMachine.run(program)
+            MachineRunReport(
+              buildString {
+                if (requestedDebugStep) appendLine("Chế độ chạy từng bước chưa áp dụng cho SdM-E.")
+                appendLine("Kết quả pt: ${result.output.joinToString(", ").ifEmpty { "(không có)" }}")
+                appendLine("Lệnh: ${result.steps} • Chu kỳ mô phỏng: ${result.cycles} • PC: ${result.pc}")
+                appendLine("Thanh ghi: ${result.registers.mapIndexed { i, value -> "r$i=$value" }.joinToString("  ")}")
+                if (program.symbols.isNotEmpty()) {
+                  appendLine("Nhãn: ${program.symbols.entries.sortedBy { it.value }.joinToString(", ") { "${it.key}=${it.value}" }}")
+                }
+                appendLine()
+                append("Mã máy:\n")
+                append(program.words.mapIndexed { address, word -> "$address  0x${word.toString(16).uppercase().padStart(4, '0')}" }.joinToString("\n"))
+              },
+              true,
+            )
+          } catch (error: SdMERuntimeException) {
+            MachineRunReport(error.message ?: "SdM-E dừng do lỗi khi chạy.", false, "E602")
+          }
+        }
+      } else {
+        val assembly = SdMAssembler.assemble(source)
+        val program = assembly.program
+        if (program == null) {
+          MachineRunReport(assembly.error ?: "Không hợp dịch được chương trình SdM.", false)
+        } else {
+          try {
+            val result = SdMVirtualMachine.run(program)
+            MachineRunReport(
+              buildString {
+                if (requestedDebugStep) appendLine("Chế độ chạy từng bước chưa áp dụng cho SdM.")
+                appendLine("Kết quả pt: ${result.output.joinToString(", ").ifEmpty { "(không có)" }}")
+                appendLine("Lệnh: ${result.steps} • PC: ${result.pc}")
+                appendLine("Thanh ghi: ${result.registers.mapIndexed { i, value -> "r$i=$value" }.joinToString("  ")}")
+                if (program.symbols.isNotEmpty()) {
+                  appendLine("Nhãn: ${program.symbols.entries.sortedBy { it.value }.joinToString(", ") { "${it.key}=${it.value}" }}")
+                }
+                appendLine()
+                append("Mã máy:\n")
+                append(program.words.mapIndexed { address, word -> "$address  0x${word.toString(16).uppercase().padStart(8, '0')}" }.joinToString("\n"))
+              },
+              true,
+            )
+          } catch (error: SdMRuntimeException) {
+            MachineRunReport(error.message ?: "Máy SdM dừng do lỗi khi chạy.", false, "E602")
+          }
+        }
+      }
+
+      val diagnostics = if (report.success) {
+        emptyList()
+      } else {
+        val assemblyMatch = Regex("""^Dòng (\d+): (.*)$""").matchEntire(report.output)
+        val runtimeMatch = Regex("""\(dòng (\d+), ô \d+\)""").find(report.output)
+        listOf(
+          SdDiagnostic(
+            code = report.errorCode,
+            phase = if (report.errorCode == "E602") 4 else 2,
+            line = assemblyMatch?.groupValues?.get(1)?.toIntOrNull()
+              ?: runtimeMatch?.groupValues?.get(1)?.toIntOrNull()
+              ?: 1,
+            col = 1,
+            fileName = entryFile,
+            message = assemblyMatch?.groupValues?.get(2) ?: report.output,
+          )
+        )
+      }
+      _uiState.update {
+        it.copy(
+          isRunning = false,
+          isPausedInDebug = false,
+          diagnostics = diagnostics,
+          consoleOutput = report.output,
+          lastExitCode = if (report.success) 0 else -1,
+          lastRunSucceeded = report.success,
+          activeTab = WorkbenchTab.CONSOLE,
+        )
+      }
+    }
+  }
+
+  private data class MachineRunReport(
+    val output: String,
+    val success: Boolean,
+    val errorCode: String = "E601",
+  )
 
   fun submitInteractiveStdin(inputLine: String) {
     val queue = activeInteractiveStdinQueue ?: return

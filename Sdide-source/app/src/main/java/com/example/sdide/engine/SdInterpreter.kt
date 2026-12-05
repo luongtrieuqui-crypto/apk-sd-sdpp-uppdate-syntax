@@ -144,12 +144,14 @@ class SdInterpreter(
     const val MAX_OUTPUT_CHARS = 400_000
     const val MAX_CALL_DEPTH = 800
     const val MAX_REBACK = 65_536
+    const val MAX_REPEAT_ITERATIONS = 65_536
     const val MAX_HEAP_SLOTS = 2_000_000
   }
 
   private class ReturnSignal(val value: SdValue) : RuntimeException(null, null, false, false)
   private class BreakSignal : RuntimeException(null, null, false, false)
   private class NextSignal : RuntimeException(null, null, false, false)
+  private class RepeatStopSignal : RuntimeException(null, null, false, false)
   private class DebugStopSignal : RuntimeException(null, null, false, false)
 
   private data class HeapBlock(
@@ -177,6 +179,7 @@ class SdInterpreter(
 
   private data class ModuleEnv(
     val structs: Map<String, SdType.StructType>,
+    val enums: Map<String, SdType.EnumType>,
     val functions: Map<String, FnDecl>,
     val voids: Map<String, VoidDecl>,
     val moduleDeps: Map<String, ModuleEnv>,
@@ -201,6 +204,14 @@ class SdInterpreter(
   private val callStack = ArrayDeque<RuntimeFrame>()
   private var stepCount = 0L
   private var lastExitCode = 0L
+  private var executionMode = SdExecutionMode.STRICT
+  private var forceTransferEnabled = false
+
+  private val sdCharacterTable: List<Char> =
+    ('0'..'9').toList() + ('a'..'z').toList() + ('A'..'Z').toList() + listOf(
+      ' ', '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/',
+      ':', ';', '<', '=', '>', '?', '@', '[', '\\', ']', '^', '_', '`', '{', '|', '}', '~',
+    )
 
   fun currentOutput(): String = output.toString()
 
@@ -246,6 +257,7 @@ class SdInterpreter(
 
   private fun buildModuleEnv(program: ProgramNode): ModuleEnv {
     val structs = LinkedHashMap<String, SdType.StructType>()
+    val enums = LinkedHashMap<String, SdType.EnumType>()
     val functions = LinkedHashMap<String, FnDecl>()
     val voids = LinkedHashMap<String, VoidDecl>()
     val deps = LinkedHashMap<String, ModuleEnv>()
@@ -255,15 +267,20 @@ class SdInterpreter(
       val extEnv = buildModuleEnv(ext)
       deps[imp.name] = extEnv
       structs.putAll(extEnv.structs)
+      enums.putAll(extEnv.enums)
+    }
+    program.mainBody.filterIsInstance<Stmt.EnumDeclStmt>().forEach {
+      enums[it.name] = SdType.EnumType(it.name, it.variants)
     }
     for (st in program.structs) {
-      val fields = st.fields.map { StructField(it.name, resolveType(it.typeName, null, null, structs)) }
+      val fields = st.fields.map { StructField(it.name, resolveType(it.typeName, null, null, structs, enums)) }
       structs[st.name] = SdType.StructType(st.name, fields)
     }
     for (fn in program.functions) functions[fn.name] = fn
     for (vd in program.voids) voids[vd.name] = vd
     return ModuleEnv(
       structs = structs,
+      enums = enums,
       functions = functions,
       voids = voids,
       moduleDeps = deps,
@@ -272,6 +289,8 @@ class SdInterpreter(
   }
 
   private fun executeProgram(program: ProgramNode, env: ModuleEnv) {
+    executionMode = program.executionMode
+    forceTransferEnabled = false
     // Evaluate globals
     for (g in program.globals) {
       val v = withTemporaryRoots {
@@ -361,15 +380,15 @@ class SdInterpreter(
     checkStepAndDebug(stmt.pos)
     when (stmt) {
       is Stmt.VarDeclStmt -> {
-        val declType = resolveType(stmt.typeName, stmt.ptrElemTypeName, stmt.arraySize, env.structs)
+        val declType = resolveType(stmt.typeName, stmt.ptrElemTypeName, stmt.arraySize, env.structs, env.enums)
         val initVal = if (stmt.initExpr != null) {
           val v = evalExpr(stmt.initExpr, scope, env)
-          coerceValue(v, declType)
+          coerceValue(v, declType, stmt.pos)
         } else {
           SdTypeUtils.defaultValueFor(declType, env.structs)
         }
         val finalType = if (stmt.isBorrowed) inferRuntimeType(initVal) else declType
-        scope.declare(stmt.name, MutableBox(initVal, finalType, isBorrowed = stmt.isBorrowed))
+        scope.declare(stmt.name, MutableBox(initVal, finalType, isBorrowed = stmt.isBorrowed, isConst = stmt.isConst))
         if (stmt.isBorrowed && aacManagedRegs.isNotEmpty() || (stmt.isBorrowed && registers.values.any { it == null })) {
           allocateAaCRegIfApplicable(stmt.name, initVal)
         }
@@ -377,7 +396,9 @@ class SdInterpreter(
 
       is Stmt.AssignStmt -> {
         val rhs = evalExpr(stmt.value, scope, env)
-        if (stmt.target is Expr.VarExpr && scope.resolve(stmt.target.name) == null && stmt.allowImplicitDecl) {
+        if (stmt.target is Expr.VarExpr && scope.resolve(stmt.target.name) == null &&
+          (stmt.allowImplicitDecl || executionMode == SdExecutionMode.LENIENT)
+        ) {
           val inferredType = inferRuntimeType(rhs)
           scope.declare(stmt.target.name, MutableBox(rhs, inferredType))
           return
@@ -443,6 +464,64 @@ class SdInterpreter(
 
       is Stmt.BrkStmt -> throw BreakSignal()
       is Stmt.NxtStmt -> throw NextSignal()
+      is Stmt.RepeatControlStmt -> {
+        if (stmt.condition == null || asBool(evalExpr(stmt.condition, scope, env), stmt.pos)) {
+          if (stmt.isStop) throw RepeatStopSignal()
+          throw NextSignal()
+        }
+      }
+
+      is Stmt.ModeStmt -> {}
+
+      is Stmt.ForceTransferStmt -> {
+        forceTransferEnabled = true
+      }
+
+      is Stmt.AssertStmt -> {
+        if (!asBool(evalExpr(stmt.condition, scope, env), stmt.condition.pos)) {
+          if (executionMode == SdExecutionMode.LENIENT) {
+            runtimeWarnings += runtimeWarning("W311", stmt.pos, "ids.assert sai; chương trình tiếp tục")
+          } else {
+            throw SdRuntimeException(SdDiagnostic("E414", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "ids.assert sai"))
+          }
+        }
+      }
+
+      is Stmt.ResultStmt -> {
+        val value = try {
+          evalExpr(stmt.expression, scope, env)
+        } catch (error: SdRuntimeException) {
+          if (error.diagnostic.code in setOf("E405", "E406", "E407", "E408", "E411", "E415", "E501")) {
+            throw error
+          }
+          val errorNumber = error.diagnostic.code.removePrefix("E").toIntOrNull() ?: throw error
+          SdValue.ErrorRefVal(errorNumber)
+        }
+        val existing = scope.resolve(stmt.name)
+        if (existing == null) {
+          scope.declare(stmt.name, MutableBox(value, inferRuntimeType(value)))
+        } else {
+          assignToTarget(Expr.VarExpr(stmt.name, stmt.pos), value, scope, env, stmt.pos)
+        }
+      }
+
+      is Stmt.EnumDeclStmt -> {}
+
+      is Stmt.MatchStmt -> {
+        val value = evalExpr(stmt.value, scope, env)
+        val branch = stmt.branches.firstOrNull {
+          it.value == null || valuesEqual(value, evalExpr(it.value, scope, env))
+        }
+        if (branch == null) {
+          if (executionMode == SdExecutionMode.LENIENT) {
+            runtimeWarnings += runtimeWarning("W310", stmt.pos, "ids.match không có nhánh phù hợp")
+          }
+        } else {
+          executeStatements(branch.body, RuntimeScope(scope), env)
+        }
+      }
+
+      is Stmt.NcleanStmt -> executeNclean(stmt, scope, env)
 
       is Stmt.BoleanStmt -> {
         for (b in stmt.branches) {
@@ -457,11 +536,11 @@ class SdInterpreter(
         val loopScope = RuntimeScope(scope)
         val initVal = evalExpr(stmt.initExpr, scope, env)
         if (stmt.initVarType != null) {
-          val t = resolveType(stmt.initVarType, null, null, env.structs)
-          loopScope.declare(stmt.initVarName, MutableBox(coerceValue(initVal, t), t))
+          val t = resolveType(stmt.initVarType, null, null, env.structs, env.enums)
+          loopScope.declare(stmt.initVarName, MutableBox(coerceValue(initVal, t, stmt.pos), t))
         } else {
           val existing = loopScope.resolve(stmt.initVarName)
-          if (existing != null) existing.value = coerceValue(initVal, existing.type)
+          if (existing != null) existing.value = coerceValue(initVal, existing.type, stmt.pos)
           else loopScope.declare(stmt.initVarName, MutableBox(initVal, inferRuntimeType(initVal)))
         }
         while (asBool(evalExpr(stmt.condition, loopScope, env), stmt.pos)) {
@@ -486,6 +565,64 @@ class SdInterpreter(
             break
           }
         }
+      }
+
+      is Stmt.RepeatStmt -> {
+        val bound = (evalExpr(stmt.bound, scope, env) as? SdValue.IntVal)?.value
+          ?: throw SdRuntimeException(SdDiagnostic("E303", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "giới hạn ids.repeat phải là int"))
+        if (bound < 0) {
+          throw SdRuntimeException(SdDiagnostic("E415", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "giới hạn ids.repeat không được âm"))
+        }
+        val minimum = if (stmt.mode == Stmt.RepeatMode.MINIMUM) bound else 0L
+        val maximum = when (stmt.mode) {
+          Stmt.RepeatMode.MINIMUM -> null
+          Stmt.RepeatMode.MAXIMUM -> bound
+          Stmt.RepeatMode.AFTER -> bound + 1
+        }
+        var count = 0L
+        var why = "max"
+        while (!(stmt.mode == Stmt.RepeatMode.MINIMUM && bound == 0L && stmt.condition == null)) {
+          if (maximum != null && count >= maximum) break
+          if (count >= MAX_REPEAT_ITERATIONS) {
+            throw SdRuntimeException(SdDiagnostic("E415", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "ids.repeat vượt quá $MAX_REPEAT_ITERATIONS lượt"))
+          }
+          count++
+          try {
+            executeStatements(stmt.body, RuntimeScope(scope), env)
+          } catch (_: NextSignal) {
+            // Continue to the repeat condition.
+          } catch (_: BreakSignal) {
+            why = "stp"
+            break
+          } catch (_: RepeatStopSignal) {
+            why = "stp"
+            break
+          }
+          val conditionMet = stmt.condition?.let { asBool(evalExpr(it, scope, env), it.pos) } ?: false
+          if (conditionMet && count >= minimum) {
+            why = "cdn"
+            break
+          }
+          if (maximum != null && count >= maximum) break
+          if (stmt.condition == null && count >= minimum) break
+          if (count >= MAX_REPEAT_ITERATIONS) {
+            throw SdRuntimeException(SdDiagnostic("E415", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "ids.repeat vượt quá $MAX_REPEAT_ITERATIONS lượt"))
+          }
+        }
+        val resultType = SdType.StructType(
+          "rpr",
+          listOf(StructField("count", SdType.IntType), StructField("why", SdType.StrType)),
+        )
+        val result = SdValue.StructVal(
+          "rpr",
+          linkedMapOf(
+            "count" to MutableBox(SdValue.IntVal(count), SdType.IntType),
+            "why" to MutableBox(SdValue.StrVal(why), SdType.StrType),
+          ),
+        )
+        val existing = scope.resolve("rpr")
+        if (existing == null) scope.declare("rpr", MutableBox(result, resultType))
+        else existing.value = result
       }
 
       is Stmt.SbStmt -> {
@@ -543,8 +680,8 @@ class SdInterpreter(
       is Stmt.RegPushNullifyStmt -> {
         if (stmt.destVarName != null && stmt.destVarType != null && stmt.registers.isNotEmpty()) {
           val rawVal = registers[stmt.registers.first()] ?: SdValue.IntVal(0L)
-          val declType = resolveType(stmt.destVarType, null, null, env.structs)
-          scope.declare(stmt.destVarName, MutableBox(coerceValue(rawVal, declType), declType))
+          val declType = resolveType(stmt.destVarType, null, null, env.structs, env.enums)
+          scope.declare(stmt.destVarName, MutableBox(coerceValue(rawVal, declType, stmt.pos), declType))
         }
         for (r in stmt.registers) {
           registers[r] = null
@@ -587,18 +724,81 @@ class SdInterpreter(
     }
   }
 
+  private fun executeNclean(stmt: Stmt.NcleanStmt, scope: RuntimeScope, env: ModuleEnv) {
+    val ncleanScope = RuntimeScope(null)
+    for (name in stmt.allowedOuterNames) {
+      val box = scope.resolve(name)
+        ?: throw SdRuntimeException(SdDiagnostic("E301", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "space.local không tìm thấy biến '$name'"))
+      ncleanScope.declare(name, box)
+    }
+
+    val allocations = LinkedHashMap<String, Int>()
+    var bodyFailure: SdRuntimeException? = null
+    try {
+      for (allocation in stmt.allocations) {
+        val bytes = asInt(evalExpr(allocation.bytes, scope, env), allocation.pos)
+        if (bytes <= 0) {
+          throw SdRuntimeException(SdDiagnostic("E407", 4, allocation.pos.line, allocation.pos.col, allocation.pos.fileName, "kích thước make.dta phải lớn hơn 0 byte"))
+        }
+        val slots = ((bytes + 7) / 8).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val ptr = allocHeap(slots, allocation.pos)
+        val heapRef = ptr.target as? PtrTarget.HeapSlotRef
+          ?: throw SdRuntimeException(SdDiagnostic("E407", 4, allocation.pos.line, allocation.pos.col, allocation.pos.fileName, "sta.alloc không tạo được vùng Heap"))
+        allocations[allocation.name] = heapRef.blockId
+        ncleanScope.declare(allocation.name, MutableBox(ptr, SdType.PtrType(null)))
+      }
+      executeStatements(stmt.body, ncleanScope, env)
+    } catch (error: SdRuntimeException) {
+      bodyFailure = error
+    } finally {
+      for (name in stmt.cleanupNames) {
+        val blockId = allocations[name] ?: continue
+        val block = heap.remove(blockId)
+          ?: throw SdRuntimeException(SdDiagnostic("E406", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "sta.free con trỏ '$name' đã được giải phóng"))
+        totalLiveHeapSlots -= block.slots.size
+      }
+      val leaked = allocations.filterValues { it in heap }.keys
+      if (leaked.isNotEmpty()) {
+        leaked.forEach { name ->
+          val blockId = allocations.getValue(name)
+          val block = heap.remove(blockId)
+          if (block != null) totalLiveHeapSlots -= block.slots.size
+        }
+        if (executionMode == SdExecutionMode.LENIENT) {
+          runtimeWarnings += runtimeWarning("W302", stmt.pos, "nclean tự giải phóng vùng chưa được nêu trong ed.last: ${leaked.joinToString()}")
+        } else if (bodyFailure == null) {
+          throw SdRuntimeException(SdDiagnostic("E412", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "khối nclean chưa giải phóng: ${leaked.joinToString()}"))
+        }
+      }
+    }
+    bodyFailure?.let { throw it }
+  }
+
   private fun assignToTarget(target: Expr, value: SdValue, scope: RuntimeScope, env: ModuleEnv, pos: SourcePos) {
+    val rootName = when (target) {
+      is Expr.VarExpr -> target.name
+      is Expr.GlobalVarExpr -> target.name
+      is Expr.MemberExpr -> (target.target as? Expr.VarExpr)?.name
+      is Expr.IndexExpr -> (target.target as? Expr.VarExpr)?.name
+      else -> null
+    }
+    val rootBox = rootName?.let { scope.resolve(it) ?: globalScope.resolve(it) }
+    if (rootBox?.isConst == true) {
+      throw SdRuntimeException(SdDiagnostic("E308", 4, pos.line, pos.col, pos.fileName, "không thể gán lại hằng const '$rootName'"))
+    }
     when (target) {
       is Expr.VarExpr -> {
         val box = scope.resolve(target.name)
           ?: throw SdRuntimeException(SdDiagnostic("E301", 4, pos.line, pos.col, pos.fileName, "biến '${target.name}' chưa khai báo"))
-        box.value = coerceValue(value, box.type)
+        if (box.isConst) throw SdRuntimeException(SdDiagnostic("E308", 4, pos.line, pos.col, pos.fileName, "không thể gán lại hằng const '${target.name}'"))
+        box.value = coerceValue(value, box.type, pos)
         aacManagedRegs[target.name]?.let { reg -> registers[reg] = box.value }
       }
       is Expr.GlobalVarExpr -> {
         val box = globalScope.resolve(target.name)
           ?: throw SdRuntimeException(SdDiagnostic("E301", 4, pos.line, pos.col, pos.fileName, "biến toàn cục '${target.name}' chưa khai báo"))
-        box.value = coerceValue(value, box.type)
+        if (box.isConst) throw SdRuntimeException(SdDiagnostic("E308", 4, pos.line, pos.col, pos.fileName, "không thể gán lại hằng const '${target.name}'"))
+        box.value = coerceValue(value, box.type, pos)
       }
       is Expr.MemberExpr -> {
         val base = evalExpr(target.target, scope, env)
@@ -607,7 +807,8 @@ class SdInterpreter(
         }
         val box = base.fields[target.field]
           ?: throw SdRuntimeException(SdDiagnostic("E301", 4, pos.line, pos.col, pos.fileName, "không có trường '${target.field}'"))
-        box.value = coerceValue(value, box.type)
+        if (box.isConst) throw SdRuntimeException(SdDiagnostic("E308", 4, pos.line, pos.col, pos.fileName, "không thể sửa trường của hằng const"))
+        box.value = coerceValue(value, box.type, pos)
       }
       is Expr.IndexExpr -> {
         val arr = evalExpr(target.target, scope, env)
@@ -617,7 +818,7 @@ class SdInterpreter(
             if (idxVal < 0 || idxVal >= arr.elements.size) {
               throw SdRuntimeException(SdDiagnostic("E404", 4, pos.line, pos.col, pos.fileName, "chỉ số mảng $idxVal ngoài phạm vi [0..${arr.elements.size - 1}]"))
             }
-            arr.elements[idxVal] = coerceValue(value, arr.elemType)
+            arr.elements[idxVal] = coerceValue(value, arr.elemType, pos)
           }
           is SdValue.PtrVal -> writeThroughPtrOffset(arr.target, idxVal, value, pos)
           else -> throw SdRuntimeException(SdDiagnostic("E303", 4, pos.line, pos.col, pos.fileName, "không thể ghi bằng chỉ số []"))
@@ -631,7 +832,8 @@ class SdInterpreter(
       is Expr.BorrowDerefExpr -> {
         val box = scope.resolve(target.varName)
           ?: throw SdRuntimeException(SdDiagnostic("E301", 4, pos.line, pos.col, pos.fileName, "biến '${target.varName}' chưa khai báo"))
-        box.value = coerceValue(value, box.type)
+        if (box.isConst) throw SdRuntimeException(SdDiagnostic("E308", 4, pos.line, pos.col, pos.fileName, "không thể gán lại hằng const '${target.varName}'"))
+        box.value = coerceValue(value, box.type, pos)
         aacManagedRegs[target.varName]?.let { reg -> registers[reg] = box.value }
       }
       else -> throw SdRuntimeException(SdDiagnostic("E303", 4, pos.line, pos.col, pos.fileName, "đích gán không hợp lệ"))
@@ -643,7 +845,8 @@ class SdInterpreter(
       null -> throw SdRuntimeException(SdDiagnostic("E405", 4, pos.line, pos.col, pos.fileName, "giải tham chiếu con trỏ null"))
       is PtrTarget.VarRef -> {
         if (offsetDelta != 0) throw SdRuntimeException(SdDiagnostic("E408", 4, pos.line, pos.col, pos.fileName, "lệch chỉ số trên con trỏ biến stack"))
-        target.box.value = coerceValue(value, target.box.type)
+        if (target.box.isConst) throw SdRuntimeException(SdDiagnostic("E308", 4, pos.line, pos.col, pos.fileName, "không thể gán lại hằng const"))
+        target.box.value = coerceValue(value, target.box.type, pos)
       }
       is PtrTarget.HeapSlotRef -> {
         val block = heap[target.blockId]
@@ -681,11 +884,20 @@ class SdInterpreter(
   }
 
   private fun evalExpr(expr: Expr, scope: RuntimeScope, env: ModuleEnv): SdValue {
-    val value = evaluateExpr(expr, scope, env)
-    if (value is SdValue.PtrVal || value is SdValue.ArrayVal || value is SdValue.StructVal) {
-      temporaryRootFrames.lastOrNull()?.add(value)
+    try {
+      val value = evaluateExpr(expr, scope, env)
+      if (value is SdValue.PtrVal || value is SdValue.ArrayVal || value is SdValue.StructVal) {
+        temporaryRootFrames.lastOrNull()?.add(value)
+      }
+      return value
+    } catch (error: SdRuntimeException) {
+      if (executionMode == SdExecutionMode.LENIENT && error.diagnostic.code in setOf("E401", "E413")) {
+        runtimeWarnings += runtimeWarning("W308", expr.pos, "${error.diagnostic.code} được chuyển thành ref*")
+        val errorCode = error.diagnostic.code.removePrefix("E").toIntOrNull() ?: throw error
+        return SdValue.ErrorRefVal(errorCode)
+      }
+      throw error
     }
-    return value
   }
 
   private fun evaluateExpr(expr: Expr, scope: RuntimeScope, env: ModuleEnv): SdValue {
@@ -711,6 +923,15 @@ class SdInterpreter(
         registers.getOrPut(expr.regName) { null } ?: SdValue.IntVal(0L)
       }
       is Expr.MemberExpr -> {
+        val enumName = (expr.target as? Expr.VarExpr)?.name
+        val enumType = enumName?.let(env.enums::get)
+        if (enumType != null) {
+          val ordinal = enumType.variants.indexOf(expr.field)
+          if (ordinal < 0) {
+            throw SdRuntimeException(SdDiagnostic("E301", 4, expr.pos.line, expr.pos.col, expr.pos.fileName, "enum '${enumType.name}' không có giá trị '${expr.field}'"))
+          }
+          return SdValue.EnumVal(enumType.name, expr.field, ordinal)
+        }
         val base = evalExpr(expr.target, scope, env) as? SdValue.StructVal
           ?: throw SdRuntimeException(SdDiagnostic("E303", 4, expr.pos.line, expr.pos.col, expr.pos.fileName, "không phải struct"))
         base.fields[expr.field]?.value
@@ -857,6 +1078,31 @@ class SdInterpreter(
       )
     }
     val args = call.args.map { evalExpr(it, scope, env) }
+    if (mod == null && call.name in setOf("ok", "errcode", "code", "char")) {
+      val value = args.single()
+      return when (call.name) {
+        "ok" -> SdValue.IntVal(if (value is SdValue.ErrorRefVal) 0L else 1L)
+        "errcode" -> SdValue.IntVal((value as? SdValue.ErrorRefVal)?.code?.toLong() ?: 0L)
+        "code" -> {
+          val text = (value as? SdValue.StrVal)?.value
+            ?: throw SdRuntimeException(SdDiagnostic("E413", 4, call.pos.line, call.pos.col, call.pos.fileName, "code cần đúng một ký tự"))
+          if (text.length != 1) {
+            throw SdRuntimeException(SdDiagnostic("E413", 4, call.pos.line, call.pos.col, call.pos.fileName, "code cần đúng một ký tự"))
+          }
+          val code = sdCharacterTable.indexOf(text.single())
+          if (code < 0) throw SdRuntimeException(SdDiagnostic("E413", 4, call.pos.line, call.pos.col, call.pos.fileName, "ký tự không có trong bảng Sd++"))
+          SdValue.IntVal(code.toLong())
+        }
+        "char" -> {
+          val code = asInt(value, call.pos)
+          if (code !in 0L..94L) {
+            throw SdRuntimeException(SdDiagnostic("E413", 4, call.pos.line, call.pos.col, call.pos.fileName, "mã ký tự phải nằm trong 0..94"))
+          }
+          SdValue.StrVal(sdCharacterTable[code.toInt()].toString())
+        }
+        else -> SdValue.UnitVal
+      }
+    }
     if (mod == "sta" && call.name == "alloc") {
       return allocHeap(asInt(args[0], call.pos).toInt(), call.pos)
     }
@@ -874,9 +1120,9 @@ class SdInterpreter(
     if (fnDecl != null) {
       for (i in fnDecl.params.indices) {
         val p = fnDecl.params[i]
-        val pType = resolveType(p.typeName, p.ptrElemTypeName, p.arraySize, targetEnv.structs)
+        val pType = resolveType(p.typeName, p.ptrElemTypeName, p.arraySize, targetEnv.structs, targetEnv.enums)
         val argVal = SdTypeUtils.deepCopyIfNeeded(args[i])
-        fnScope.declare(p.name, MutableBox(coerceValue(argVal, pType), pType))
+        fnScope.declare(p.name, MutableBox(coerceValue(argVal, pType, call.pos), pType))
       }
       callStack.addLast(RuntimeFrame(fnDecl.name, fnDecl.pos.line, fnScope))
       return try {
@@ -890,9 +1136,9 @@ class SdInterpreter(
     } else if (voidDecl != null) {
       for (i in voidDecl.params.indices) {
         val p = voidDecl.params[i]
-        val pType = resolveType(p.typeName, p.ptrElemTypeName, p.arraySize, targetEnv.structs)
+        val pType = resolveType(p.typeName, p.ptrElemTypeName, p.arraySize, targetEnv.structs, targetEnv.enums)
         val argVal = SdTypeUtils.deepCopyIfNeeded(args[i])
-        fnScope.declare(p.name, MutableBox(coerceValue(argVal, pType), pType))
+        fnScope.declare(p.name, MutableBox(coerceValue(argVal, pType, call.pos), pType))
       }
       callStack.addLast(RuntimeFrame(voidDecl.name, voidDecl.pos.line, fnScope))
       try {
@@ -982,7 +1228,8 @@ class SdInterpreter(
         is SdValue.StructVal -> if (visitedAggregates.add(value)) {
           value.fields.values.forEach { pending.addLast(it.value) }
         }
-        is SdValue.IntVal, is SdValue.FloatVal, is SdValue.StrVal, is SdValue.BoolVal, SdValue.UnitVal -> Unit
+        is SdValue.IntVal, is SdValue.FloatVal, is SdValue.StrVal, is SdValue.BoolVal,
+        is SdValue.ErrorRefVal, is SdValue.EnumVal, SdValue.UnitVal -> Unit
       }
     }
 
@@ -1066,7 +1313,7 @@ class SdInterpreter(
           if (arr != null) {
             val count = min(n, arr.elements.size)
             for (i in 0 until count) {
-              arr.elements[i] = coerceValue(fill, arr.elemType)
+              arr.elements[i] = coerceValue(fill, arr.elemType, pos)
             }
           }
           SdValue.UnitVal
@@ -1298,6 +1545,8 @@ class SdInterpreter(
     else String.format(Locale.US, "%.2f", v.value)
     is SdValue.StrVal -> v.value
     is SdValue.BoolVal -> if (v.value) "true" else "false"
+    is SdValue.ErrorRefVal -> v.toString()
+    is SdValue.EnumVal -> v.toString()
     is SdValue.PtrVal -> v.toString()
     is SdValue.ArrayVal -> v.toString()
     is SdValue.StructVal -> v.toString()
@@ -1312,15 +1561,34 @@ class SdInterpreter(
     debugController?.onOutputChunk(text)
   }
 
-  private fun resolveType(name: String, ptrElem: String?, arrSize: Int?, structs: Map<String, SdType.StructType>): SdType {
+  private fun runtimeWarning(code: String, pos: SourcePos, message: String): SdDiagnostic =
+    SdDiagnostic(code, 4, pos.line, pos.col, pos.fileName, message, severity = DiagnosticSeverity.WARNING)
+
+  private fun isIntegerType(type: SdType): Boolean =
+    type == SdType.IntType || type is SdType.BoundedIntType
+
+  private fun resolveType(
+    name: String,
+    ptrElem: String?,
+    arrSize: Int?,
+    structs: Map<String, SdType.StructType>,
+    enums: Map<String, SdType.EnumType> = emptyMap(),
+  ): SdType {
     val base = when (name) {
       "int" -> SdType.IntType
       "float" -> SdType.FloatType
       "str" -> SdType.StrType
       "bool" -> SdType.BoolType
       "void" -> SdType.VoidType
-      "ptr" -> SdType.PtrType(ptrElem?.let { resolveType(it, null, null, structs) })
-      else -> structs[name] ?: SdType.UnknownType
+      "ptr" -> SdType.PtrType(ptrElem?.let { resolveType(it, null, null, structs, enums) })
+      else -> {
+        val bits = Regex("""int\((\d+)\)""").matchEntire(name)?.groupValues?.get(1)?.toIntOrNull()
+        when {
+          bits != null && bits in 1..52 -> SdType.BoundedIntType(bits)
+          name in enums -> enums.getValue(name)
+          else -> structs[name] ?: SdType.UnknownType
+        }
+      }
     }
     return if (arrSize != null) SdType.ArrayType(base, arrSize) else base
   }
@@ -1330,23 +1598,68 @@ class SdInterpreter(
     is SdValue.FloatVal -> SdType.FloatType
     is SdValue.StrVal -> SdType.StrType
     is SdValue.BoolVal -> SdType.BoolType
+    is SdValue.ErrorRefVal -> SdType.ErrorRefType
+    is SdValue.EnumVal -> SdType.UnknownType
     is SdValue.PtrVal -> SdType.PtrType(null)
     is SdValue.ArrayVal -> SdType.ArrayType(v.elemType, v.elements.size)
     is SdValue.StructVal -> SdType.UnknownType
     SdValue.UnitVal -> SdType.VoidType
   }
 
-  private fun coerceValue(v: SdValue, targetType: SdType): SdValue {
+  private fun coerceValue(
+    v: SdValue,
+    targetType: SdType,
+    pos: SourcePos = SourcePos(1, 1, mainFileName),
+  ): SdValue {
+    if (targetType == SdType.FloatType && v is SdValue.FloatVal) return v
     if (targetType == SdType.FloatType && v is SdValue.IntVal) {
       return SdValue.FloatVal(v.value.toDouble())
+    }
+    if (v is SdValue.ErrorRefVal) return v
+    val numeric = when (v) {
+      is SdValue.IntVal -> v.value
+      is SdValue.FloatVal -> {
+        if (targetType != SdType.IntType && targetType !is SdType.BoundedIntType) return v
+        if (!forceTransferEnabled && executionMode != SdExecutionMode.LENIENT) {
+          throw SdRuntimeException(SdDiagnostic("E303", 4, pos.line, pos.col, pos.fileName, "float sang int cần ids.forceTransfer(float, int)"))
+        }
+        if (executionMode == SdExecutionMode.LENIENT && !forceTransferEnabled) {
+          runtimeWarnings += runtimeWarning("W304", pos, "tự cắt float sang int về 0")
+        }
+        v.value.toLong()
+      }
+      else -> return v
+    }
+    if (targetType is SdType.BoundedIntType) {
+      val max = 1L shl targetType.bits
+      if (numeric < -max || numeric > max) {
+        if (executionMode != SdExecutionMode.LENIENT) {
+          throw SdRuntimeException(SdDiagnostic("E410", 4, pos.line, pos.col, pos.fileName, "giá trị $numeric ngoài miền int(${targetType.bits}) [-$max..$max]"))
+        }
+        val clamped = numeric.coerceIn(-max, max)
+        runtimeWarnings += runtimeWarning("W306", pos, "$numeric bị kẹp vào miền int(${targetType.bits})")
+        return SdValue.IntVal(clamped)
+      }
+      return SdValue.IntVal(numeric)
+    }
+    if (targetType == SdType.IntType && v is SdValue.FloatVal) {
+      return SdValue.IntVal(SdTypeUtils.checkSafeInt(numeric, pos.line, pos.col, pos.fileName))
+    }
+    if (targetType == SdType.IntType && v is SdValue.IntVal) {
+      return SdValue.IntVal(SdTypeUtils.checkSafeInt(numeric, pos.line, pos.col, pos.fileName))
     }
     return v
   }
 
   private fun asBool(v: SdValue, pos: SourcePos): Boolean = when (v) {
     is SdValue.BoolVal -> v.value
+    is SdValue.IntVal -> if (executionMode == SdExecutionMode.LENIENT) v.value != 0L else invalidBoolean(v, pos)
+    is SdValue.FloatVal -> if (executionMode == SdExecutionMode.LENIENT) v.value != 0.0 else invalidBoolean(v, pos)
     else -> throw SdRuntimeException(SdDiagnostic("E303", 4, pos.line, pos.col, pos.fileName, "kỳ vọng bool, gặp '$v'"))
   }
+
+  private fun invalidBoolean(value: SdValue, pos: SourcePos): Nothing =
+    throw SdRuntimeException(SdDiagnostic("E303", 4, pos.line, pos.col, pos.fileName, "kỳ vọng bool, gặp '$value'"))
 
   private fun asInt(v: SdValue, pos: SourcePos): Long = when (v) {
     is SdValue.IntVal -> v.value
@@ -1367,6 +1680,8 @@ class SdInterpreter(
     a is SdValue.StrVal && b is SdValue.StrVal -> a.value == b.value
     a is SdValue.BoolVal && b is SdValue.BoolVal -> a.value == b.value
     a is SdValue.PtrVal && b is SdValue.PtrVal -> a.target == b.target
+    a is SdValue.EnumVal && b is SdValue.EnumVal -> a.enumName == b.enumName && a.variant == b.variant
+    a is SdValue.ErrorRefVal && b is SdValue.ErrorRefVal -> a.code == b.code
     else -> a == b
   }
 

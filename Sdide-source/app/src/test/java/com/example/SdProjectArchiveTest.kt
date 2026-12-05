@@ -15,6 +15,8 @@ class SdProjectArchiveTest {
     val files = linkedMapOf(
       "main.sd" to "sta(main){ iid: ref* 0 ed }",
       "helpers.sdpp" to "ssta { } ##",
+      "demo.sdm" to "sta main\n*m\nhl\n:&\ned",
+      "demo.sdme" to "sta main\n*m\nhl\n:&\ned",
       "notes.txt" to "project notes",
     )
     val archive = ByteArrayOutputStream()

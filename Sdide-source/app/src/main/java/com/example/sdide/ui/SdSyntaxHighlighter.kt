@@ -14,9 +14,11 @@ object SdSyntaxHighlighter {
   internal val keywords = setOf(
     "ssta", "sta", "iid", "edt", "ed", "bolean", "for", "while", "dbl", "bln",
     "strt", "fn", "void", "struct", "dta", "rtn", "unkw", "cdn", "tf", "chck",
-    "else", "brk", "nxt", "define", "defk", "init", "ids", "sb", "block",
+    "else", "brk", "nxt", "stp", "repeat", "rpr", "define", "defk", "init", "ids", "sb", "block",
     "remaining", "transf", "break", "call", "main", "start", "on", "pause",
-    "off", "stop", "and", "or", "not", "nx", "true", "false",
+    "off", "stop", "max", "after", "and", "or", "not", "nx", "true", "false",
+    "mv", "mr", "ad", "sb", "ml", "dv", "an", "xr", "nt", "sl", "sr", "ai",
+    "ld", "st", "jm", "jz", "jn", "jl", "cl", "rt", "ps", "pp", "pt", "hl", "lh",
   )
 
   internal val types = setOf("int", "float", "str", "bool", "ptr", "iptedt")
@@ -43,7 +45,8 @@ object SdSyntaxHighlighter {
         if (c == '%' && isForeignBlockStart(text, i)) {
           val openingEnd = text.indexOf('\n', i).let { if (it < 0) n else it }
           addStyle(SpanStyle(color = colors.flag, fontWeight = FontWeight.Bold), i, openingEnd)
-          val endTag = if (text.substring(i, openingEnd).trim() == "%C") "%endC" else "%endJava"
+          val directive = text.substring(i, openingEnd).trim()
+          val endTag = if (directive.startsWith("%language ")) "%endlanguage" else if (directive == "%C") "%endC" else "%endJava"
           var bodyEnd = n
           var closingEnd = n
           var scan = if (openingEnd < n) openingEnd + 1 else n
@@ -196,7 +199,9 @@ object SdSyntaxHighlighter {
     } ?: return false
     if (firstNonWhitespace != offset) return false
     val lineEnd = text.indexOf('\n', offset).let { if (it < 0) text.length else it }
-    return text.substring(offset, lineEnd).trim() in setOf("%C", "%Java")
+    val directive = text.substring(offset, lineEnd).trim()
+    return directive in setOf("%C", "%Java") ||
+      Regex("""%language\s+(?:C|Java)""").matches(directive)
   }
 }
 

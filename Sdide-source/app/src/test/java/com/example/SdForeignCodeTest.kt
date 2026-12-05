@@ -75,6 +75,33 @@ class SdForeignCodeTest {
   }
 
   @Test
+  fun genericLanguageDirectiveSupportsCAndJavaWithMatchingTerminator() {
+    val source = """
+      %language C
+      // sd export: int add(int left, int right)
+      int64_t add(int64_t left, int64_t right) { return left + right; }
+      %endlanguage
+      %language Java
+      // sd export: int twice(int value)
+      public static long twice(long value) { return value * 2; }
+      %endlanguage
+      sta(main){
+        iid: ref* C.add(20 ' 22) ed
+      }
+    """.trimIndent()
+
+    val compilation = SdIdeEngine.compileAndCheck("language.sd", mapOf("language.sd" to source))
+
+    assertFalse(compilation.diagnostics.joinToString { it.format() }, compilation.hasErrors)
+    assertTrue(compilation.cSourceCode.orEmpty().contains("add(20LL, 22LL)"))
+    assertTrue(compilation.foreignSources["SdForeignJava.java"].orEmpty().contains("twice"))
+
+    val wrongEnd = source.replace("%endlanguage", "%endC")
+    val boundaryError = SdIdeEngine.compileAndCheck("language.sd", mapOf("language.sd" to wrongEnd))
+    assertTrue(boundaryError.diagnostics.any { it.code == "E223" })
+  }
+
+  @Test
   fun checksForeignSignaturesAndRejectsDuplicateExports() {
     val wrongType = """
       %C

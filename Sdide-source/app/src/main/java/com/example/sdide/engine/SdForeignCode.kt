@@ -39,6 +39,7 @@ data class SdPreparedSource(
 
 object SdForeignCodeExtractor {
   private val startTags = SdForeignLanguage.entries.associateBy { "%${it.tag}" }
+  private val languageDirective = Regex("""%language\s+([A-Za-z][A-Za-z0-9_]*)""")
   private val exportPattern = Regex(
     """//\s*sd\s+export:\s*(int|float|str|bool|void)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*""",
   )
@@ -47,6 +48,7 @@ object SdForeignCodeExtractor {
     val chars = source.toCharArray()
     val blocks = mutableListOf<SdForeignCodeBlock>()
     var activeLanguage: SdForeignLanguage? = null
+    var expectedEnd: String? = null
     var blockStartLine = 0
     var blockStartCol = 0
     var blockSource = StringBuilder()
@@ -65,28 +67,31 @@ object SdForeignCodeExtractor {
 
       if (activeLanguage == null) {
         if (!commentTracker.isInsideComment()) {
-          val language = startTags[trimmed]
+          val genericLanguage = languageDirective.matchEntire(trimmed)?.groupValues?.get(1)
+          val language = genericLanguage?.let { tag -> SdForeignLanguage.entries.firstOrNull { it.tag == tag } }
+            ?: startTags[trimmed]
           if (language != null) {
             activeLanguage = language
+            expectedEnd = if (genericLanguage != null) "%endlanguage" else "%end${language.tag}"
             blockStartLine = lineNumber
             blockStartCol = leadingSpaces + 1
             blockSource = StringBuilder()
             exports = mutableListOf()
             eraseLine(chars, lineStart, newline)
             openedBlock = true
-          } else if (trimmed.matches(Regex("""%[A-Za-z][A-Za-z0-9_]*"""))) {
-            val tag = trimmed.drop(1)
+          } else if (genericLanguage != null || trimmed.matches(Regex("""%[A-Za-z][A-Za-z0-9_]*"""))) {
+            val tag = genericLanguage ?: trimmed.drop(1)
             throw extractionError(
               fileName,
               lineNumber,
               leadingSpaces + 1,
-              "không hỗ trợ khối ngôn ngữ '%$tag'; hiện hỗ trợ chính xác %C và %Java",
+              "không hỗ trợ khối ngôn ngữ '$tag'; hiện chỉ có backend cho C và Java",
             )
           }
         }
       } else {
-        val expectedEnd = "%end${activeLanguage.tag}"
-        if (trimmed == expectedEnd) {
+        val endDirective = expectedEnd ?: "%end${activeLanguage.tag}"
+        if (trimmed == endDirective) {
           eraseLine(chars, lineStart, newline)
           blocks += SdForeignCodeBlock(
             language = activeLanguage,
@@ -95,19 +100,20 @@ object SdForeignCodeExtractor {
             pos = SourcePos(blockStartLine, blockStartCol, fileName),
           )
           activeLanguage = null
-        } else if (trimmed == "%endC" || trimmed == "%endJava") {
+          expectedEnd = null
+        } else if (trimmed == "%endC" || trimmed == "%endJava" || trimmed == "%endlanguage") {
           throw extractionError(
             fileName,
             lineNumber,
             leadingSpaces + 1,
-            "đóng sai ngôn ngữ: đang ở %${activeLanguage.tag}, phải dùng $expectedEnd",
+            "đóng sai ngôn ngữ: đang ở %${activeLanguage.tag}, phải dùng $endDirective",
           )
-        } else if (trimmed in startTags) {
+        } else if (trimmed in startTags || languageDirective.matches(trimmed)) {
           throw extractionError(
             fileName,
             lineNumber,
             leadingSpaces + 1,
-            "không cho phép lồng khối ngôn ngữ; hãy đóng khối hiện tại bằng $expectedEnd trước",
+            "không cho phép lồng khối ngôn ngữ; hãy đóng khối hiện tại bằng $endDirective trước",
           )
         } else {
           val exportMatch = exportPattern.matchEntire(trimmed)
@@ -136,7 +142,7 @@ object SdForeignCodeExtractor {
         fileName,
         blockStartLine,
         blockStartCol,
-        "khối %${activeLanguage.tag} chưa đóng bằng %end${activeLanguage.tag}",
+        "khối %${activeLanguage.tag} chưa đóng bằng ${expectedEnd ?: "%end${activeLanguage.tag}"}",
       )
     }
 
@@ -225,7 +231,7 @@ object SdForeignCodeExtractor {
         col = col,
         fileName = fileName,
         message = message,
-        hint = "mỗi khối mở bằng %C hoặc %Java trên một dòng riêng và đóng bằng đúng %endC hoặc %endJava",
+        hint = "dùng %C ... %endC, %Java ... %endJava, hoặc %language C|Java ... %endlanguage; mỗi dấu nằm trên một dòng riêng",
       )
     )
 

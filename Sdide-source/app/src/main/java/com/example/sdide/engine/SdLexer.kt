@@ -151,6 +151,21 @@ class SdLexer(
         tokens.add(readString(tokLine, tokCol, hadNewline))
         continue
       }
+      if (c == '\'' && peek(2) == '\'') {
+        advance()
+        val value = advance()
+        advance()
+        tokens.add(
+          SdToken(
+            TokenType.STR_LIT,
+            value.toString(),
+            tokLine,
+            tokCol,
+            precededByNewline = hadNewline,
+          )
+        )
+        continue
+      }
 
       // Two-char tokens
       val c2 = peek(1)

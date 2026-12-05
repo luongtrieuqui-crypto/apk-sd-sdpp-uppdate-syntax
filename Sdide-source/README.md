@@ -55,9 +55,20 @@ editor, modify the sample, and assemble/run it. This is a virtual-machine
 simulation; it neither generates nor executes native code on the phone.
 
 The searchable book catalog now lists chapters 1–41 and labels implementation
-status. Chapters 31–33 (SdM-E hardware) and chapters 34–40 (new high-level
-Sd++ syntax, strict/lenient modes, and automation) are currently curriculum
-reference only. They are not represented as supported runtime features.
+status. Workspace and ZIP projects accept `.sdm` and `.sdme`; pressing **Chạy**
+on either machine source uses its own assembler and bounded virtual machine.
+SdM-E implements chapters 31–32 as a separate 16-bit ISA simulator with
+relative branches, 16-bit words, `lh`, stack calls, output, and modeled
+instruction cycles. A sample exercises its loop syntax and links back to SdM
+control flow in chapters 27–28. Sd++ v11 Chapters 34–38 run in the interpreter,
+with curriculum samples for repeat, `nclean`, `int(n)`, `ids.res`,
+`ids.forceTransfer`, strict/lenient behavior, `const`, `ids.assert`, `enum`,
+and `ids.match`. C99 export reports unsupported constructs rather than
+emitting incomplete code. Chapter 39 has an early Native IR mapping but no
+hardware backend; Chapter 33's Verilog/RTL toolchain and Chapter 40's
+JSON/fuzzing toolchain are not implemented. Module visibility and generic
+functions remain specification-only. The sample library is curated and does
+not yet include every code listing in both textbooks.
 
 ## Foreign-language blocks and typed exports
 
@@ -79,6 +90,10 @@ sta(main){
   iid: ref* C.add(20 ' 22) ed
 }
 ```
+
+`%language C` and `%language Java` can be used instead of the short `%C` and
+`%Java` tags; close either generic block with `%endlanguage`. The original
+language-specific closing tags remain supported.
 
 `// sd export:` is an explicit, language-neutral ABI declaration written as a
 valid C/Java line comment. Export signatures support `int`, `float`, `bool`,

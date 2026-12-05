@@ -61,6 +61,12 @@ class SdParser(
     err(code, t, msg ?: "kỳ vọng '$type' nhưng gặp '${t.lexeme}'")
   }
 
+  private fun expectIdent(word: String, code: String, msg: String): SdToken {
+    val token = expect(TokenType.IDENT, code, msg)
+    if (token.lexeme != word) err(code, token, msg)
+    return token
+  }
+
   fun parseCompilationUnit(): SdCompilationUnit {
     // Check if there is any SEMI token inside braces vs top-level
     val hasTopLevelSemi = hasTopLevelSemicolon()
@@ -247,6 +253,10 @@ class SdParser(
   private var lastAutoClosePosIdx = -1
   private var printAlias = "ids.pri"
   private var mainAlias = "main"
+  private var repeatNesting = 0
+  private var executionMode = SdExecutionMode.STRICT
+  private var hasSeenProgramStatement = false
+  private val enumNames = mutableSetOf<String>()
 
   private fun parseSingleProgram(
     isPartOfSdAll: Boolean,
@@ -365,6 +375,7 @@ class SdParser(
       mainBody = mainBody ?: emptyList(),
       mainPos = mainPos,
       hasExplicitMain = mainBody != null,
+      executionMode = executionMode,
     )
   }
 
@@ -597,6 +608,7 @@ class SdParser(
       mainBody = finalMain,
       mainPos = finalMainPos,
       hasExplicitMain = explicitMainBody != null,
+      executionMode = executionMode,
     )
   }
 
@@ -1036,6 +1048,74 @@ class SdParser(
       err("E213", t, "ranh giới :& đặt sai vị trí")
     }
 
+    if (check(TokenType.IDENT, "ids") && peek(1).type == TokenType.DOT && peek(2).lexeme == "mode") {
+      if (hasSeenProgramStatement) {
+        err("E201", t, "ids.mode phải là câu lệnh đầu tiên của tệp hoặc ngăn")
+      }
+      advance(); advance(); advance()
+      expect(TokenType.COLON, "E201", "ids.mode cần dấu ':'")
+      val mode = expect(TokenType.IDENT, "E201", "ids.mode chỉ nhận strict hoặc lenient")
+      val requestedMode = when (mode.lexeme) {
+        "strict" -> SdExecutionMode.STRICT
+        "lenient" -> SdExecutionMode.LENIENT
+        else -> err("E201", mode, "ids.mode chỉ nhận strict hoặc lenient")
+      }
+      consumeStatementEnd(requireExplicit = true)
+      executionMode = requestedMode
+      hasSeenProgramStatement = true
+      return Stmt.ModeStmt(requestedMode, pos)
+    }
+
+    hasSeenProgramStatement = true
+
+    if (check(TokenType.IDENT, "ids") && peek(1).type == TokenType.DOT && peek(2).lexeme == "repeat") {
+      return parseRepeatStatement(pos, inSb)
+    }
+    if (check(TokenType.IDENT, "ids") && peek(1).type == TokenType.DOT && peek(2).lexeme == "forceTransfer") {
+      advance(); advance(); advance()
+      expect(TokenType.LPAREN, "E201")
+      expectIdent("float", "E201", "ids.forceTransfer chỉ nhận (float, int)")
+      expect(TokenType.COMMA, "E201")
+      expectIdent("int", "E201", "ids.forceTransfer chỉ nhận (float, int)")
+      expect(TokenType.RPAREN, "E201")
+      consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
+      return Stmt.ForceTransferStmt(pos)
+    }
+    if (check(TokenType.IDENT, "ids") && peek(1).type == TokenType.DOT && peek(2).lexeme == "assert") {
+      advance(); advance(); advance()
+      expect(TokenType.COLON, "E201", "ids.assert cần dấu ':'")
+      val condition = parseExpr()
+      consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
+      return Stmt.AssertStmt(condition, pos)
+    }
+    if (check(TokenType.IDENT, "ids") && peek(1).type == TokenType.DOT && peek(2).lexeme == "res") {
+      advance(); advance(); advance()
+      expect(TokenType.COLON, "E201", "ids.res cần dấu ':'")
+      val name = expect(TokenType.IDENT, "E201", "ids.res cần tên biến").lexeme
+      expect(TokenType.ASSIGN, "E201", "ids.res cần phép gán")
+      val expression = parseExpr()
+      consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
+      return Stmt.ResultStmt(name, expression, pos)
+    }
+    if (check(TokenType.IDENT, "idsMemor") && peek(1).type == TokenType.DOT && peek(2).lexeme == "clr") {
+      return parseNcleanStatement(pos)
+    }
+    if (check(TokenType.IDENT, "enum")) {
+      return parseEnumDeclaration(pos)
+    }
+    if (check(TokenType.IDENT, "ids") && peek(1).type == TokenType.DOT && peek(2).lexeme == "match") {
+      return parseMatchStatement(pos)
+    }
+    if (check(TokenType.IDENT, "const")) {
+      return parseConstDeclaration(pos)
+    }
+    if (isFlatVariableDeclarationStart()) {
+      return parseFlatVariableDeclaration(pos)
+    }
+    if (repeatNesting > 0 && check(TokenType.IDENT) && peek().lexeme in setOf("stp", "nxt")) {
+      return parseRepeatControlStatement(pos)
+    }
+
     // impt*AaC inside block
     if (check(TokenType.IMPT_STAR)) {
       if (inAaC) {
@@ -1176,6 +1256,229 @@ class SdParser(
     err("E202", t, "lệnh lạ hoặc thiếu cú pháp: '${t.lexeme}'")
   }
 
+  private fun parseRepeatStatement(pos: SourcePos, inSb: Boolean): Stmt.RepeatStmt {
+    advance()
+    expect(TokenType.DOT, "E216")
+    expectIdent("repeat", "E216", "sau ids. cần repeat")
+    expect(TokenType.LPAREN, "E216")
+    val mode = when {
+      check(TokenType.IDENT, "max") && peek(1).type == TokenType.COLON -> {
+        advance()
+        advance()
+        Stmt.RepeatMode.MAXIMUM
+      }
+      check(TokenType.IDENT, "after") && peek(1).type == TokenType.COLON -> {
+        advance()
+        advance()
+        Stmt.RepeatMode.AFTER
+      }
+      else -> Stmt.RepeatMode.MINIMUM
+    }
+    val bound = parseExpr()
+    expect(TokenType.RPAREN, "E216")
+    expect(TokenType.FAT_ARROW, "E216")
+    expectIdent("rpr", "E216", "thiếu tên khối rpr")
+    expectIdent("sta", "E216", "thiếu sta() trong khối repeat")
+    expect(TokenType.LPAREN, "E216")
+    expect(TokenType.RPAREN, "E216")
+    expect(TokenType.LBRACE, "E203")
+    repeatNesting++
+    val body = try {
+      parseBlockStatements(inLoop = true, inSb = inSb, isSdppCtx = true)
+    } finally {
+      repeatNesting--
+    }
+    expect(TokenType.RBRACE, "E203", "thiếu '}' đóng thân repeat")
+    expectIdent("cdn", "E216", "sau thân repeat cần cdn.rpr(...)")
+    expect(TokenType.DOT, "E216")
+    expectIdent("rpr", "E216", "sau cdn. cần rpr")
+    expect(TokenType.LPAREN, "E216")
+    val condition = if (check(TokenType.RPAREN)) null else parseExpr()
+    expect(TokenType.RPAREN, "E216")
+    consumeStatementEnd(requireExplicit = true)
+    return Stmt.RepeatStmt(mode, bound, condition, body, pos)
+  }
+
+  private fun parseRepeatControlStatement(pos: SourcePos): Stmt.RepeatControlStmt {
+    val keyword = advance()
+    if (!match(TokenType.LBRACKET)) {
+      err("E216", keyword, "${keyword.lexeme} trong repeat phải dùng dạng ${keyword.lexeme}[điều_kiện]")
+    }
+    val condition = if (check(TokenType.RBRACKET)) null else parseExpr()
+    expect(TokenType.RBRACKET, "E216")
+    consumeStatementEnd(requireExplicit = true)
+    return Stmt.RepeatControlStmt(isStop = keyword.lexeme == "stp", condition, pos)
+  }
+
+  private fun parseNcleanStatement(pos: SourcePos): Stmt.NcleanStmt {
+    advance(); advance(); advance()
+    expect(TokenType.COLON, "E201")
+    expectIdent("make", "E201", "thiếu make.dta trong idsMemor.clr")
+    expect(TokenType.DOT, "E201")
+    expectIdent("dta", "E201", "thiếu make.dta trong idsMemor.clr")
+    val allocations = mutableListOf<Stmt.NcleanAllocation>()
+    expect(TokenType.LBRACE, "E203")
+    while (!check(TokenType.RBRACE) && !check(TokenType.EOF)) {
+      val name = expect(TokenType.IDENT, "E201", "thiếu tên con trỏ trong make.dta")
+      expect(TokenType.ASSIGN, "E201")
+      expectIdent("sta", "E201", "make.dta chỉ nhận sta.alloc")
+      expect(TokenType.DOT, "E201")
+      expectIdent("alloc", "E201", "make.dta chỉ nhận sta.alloc")
+      expect(TokenType.LPAREN, "E201")
+      val bytes = parseExpr()
+      expect(TokenType.RPAREN, "E201")
+      allocations += Stmt.NcleanAllocation(name.lexeme, bytes, SourcePos(name.line, name.col, fileName))
+      if (!match(TokenType.COMMA) && !match(TokenType.QUOTE_SEP)) break
+    }
+    expect(TokenType.RBRACE, "E203")
+    expect(TokenType.COMMA, "E201")
+    expectIdent("space", "E201", "thiếu space.local trong idsMemor.clr")
+    expect(TokenType.DOT, "E201")
+    expectIdent("local", "E201", "thiếu space.local trong idsMemor.clr")
+    val allowed = parseIdentifierSet()
+    expect(TokenType.COMMA, "E201")
+    expectIdent("ed", "E201", "thiếu ed.last trong idsMemor.clr")
+    expect(TokenType.DOT, "E201")
+    expectIdent("last", "E201", "thiếu ed.last trong idsMemor.clr")
+    expect(TokenType.LBRACE, "E203")
+    val cleanupNames = mutableListOf<String>()
+    while (!check(TokenType.RBRACE) && !check(TokenType.EOF)) {
+      expectIdent("sta", "E201", "ed.last chỉ nhận sta.free")
+      expect(TokenType.DOT, "E201")
+      expectIdent("free", "E201", "ed.last chỉ nhận sta.free")
+      expect(TokenType.LPAREN, "E201")
+      cleanupNames += expect(TokenType.IDENT, "E201", "sta.free cần tên con trỏ").lexeme
+      expect(TokenType.RPAREN, "E201")
+      if (!match(TokenType.COMMA) && !match(TokenType.QUOTE_SEP)) break
+    }
+    expect(TokenType.RBRACE, "E203")
+    expect(TokenType.LBRACKET, "E203", "thiếu '[' mở thân nclean")
+    val body = mutableListOf<Stmt>()
+    while (!check(TokenType.RBRACKET) && !check(TokenType.EOF)) {
+      body += parseStatement(inLoop = false, inSb = false, isSdppCtx = true)
+    }
+    expect(TokenType.RBRACKET, "E203", "thiếu ']' đóng thân nclean")
+    expectIdent("cln", "E201", "thiếu cln sau thân nclean")
+    consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
+    return Stmt.NcleanStmt(allocations, allowed, cleanupNames, body, pos)
+  }
+
+  private fun parseIdentifierSet(): List<String> {
+    val names = mutableListOf<String>()
+    expect(TokenType.LBRACE, "E203")
+    while (!check(TokenType.RBRACE) && !check(TokenType.EOF)) {
+      names += expect(TokenType.IDENT, "E201", "space.local chỉ nhận tên biến").lexeme
+      if (!match(TokenType.COMMA) && !match(TokenType.QUOTE_SEP)) break
+    }
+    expect(TokenType.RBRACE, "E203")
+    return names
+  }
+
+  private fun parseEnumDeclaration(pos: SourcePos): Stmt.EnumDeclStmt {
+    advance()
+    val name = expect(TokenType.IDENT, "E201", "enum cần tên kiểu")
+    if (!enumNames.add(name.lexeme)) {
+      err("E302", name, "trùng tên enum '${name.lexeme}'")
+    }
+    expect(TokenType.LBRACE, "E203")
+    val variants = mutableListOf<String>()
+    while (!check(TokenType.RBRACE) && !check(TokenType.EOF)) {
+      val variant = expect(TokenType.IDENT, "E201", "enum cần ít nhất một tên giá trị")
+      if (variant.lexeme in variants) err("E302", variant, "trùng giá trị enum '${variant.lexeme}'")
+      variants += variant.lexeme
+      if (!match(TokenType.QUOTE_SEP) && !match(TokenType.COMMA)) break
+    }
+    if (variants.isEmpty()) err("E201", name, "enum cần ít nhất một tên giá trị")
+    expect(TokenType.RBRACE, "E203")
+    consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
+    return Stmt.EnumDeclStmt(name.lexeme, variants, pos)
+  }
+
+  private fun parseMatchStatement(pos: SourcePos): Stmt.MatchStmt {
+    advance(); advance(); advance()
+    expect(TokenType.LPAREN, "E201")
+    val value = parseExpr()
+    expect(TokenType.RPAREN, "E201")
+    expect(TokenType.LBRACE, "E203")
+    val branches = mutableListOf<Stmt.MatchBranch>()
+    var sawElse = false
+    while (!check(TokenType.RBRACE) && !check(TokenType.EOF)) {
+      val branchPos = SourcePos(peek().line, peek().col, fileName)
+      if (match(TokenType.IDENT, "when")) {
+        if (sawElse) err("E202", tokens[idx - 1], "when không được đặt sau else trong ids.match")
+        val caseValue = parseExpr()
+        expect(TokenType.LBRACE, "E203")
+        val body = parseBlockStatements(inLoop = false, inSb = false, isSdppCtx = true)
+        expect(TokenType.RBRACE, "E203")
+        branches += Stmt.MatchBranch(caseValue, body, branchPos)
+      } else if (match(TokenType.IDENT, "else")) {
+        if (sawElse) err("E302", tokens[idx - 1], "ids.match chỉ được có một else")
+        sawElse = true
+        expect(TokenType.LBRACE, "E203")
+        val body = parseBlockStatements(inLoop = false, inSb = false, isSdppCtx = true)
+        expect(TokenType.RBRACE, "E203")
+        branches += Stmt.MatchBranch(null, body, branchPos)
+      } else {
+        err("E202", peek(), "ids.match chỉ nhận các nhánh when hoặc else")
+      }
+    }
+    expect(TokenType.RBRACE, "E203")
+    consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
+    return Stmt.MatchStmt(value, branches, pos)
+  }
+
+  private fun parseConstDeclaration(pos: SourcePos): Stmt.VarDeclStmt {
+    advance()
+    val (typeName, ptrElem) = parseDeclaredType()
+    val name = expect(TokenType.IDENT, "E201", "const cần tên hằng")
+    expect(TokenType.ASSIGN, "E201", "const cần giá trị khởi tạo")
+    val init = parseExpr()
+    consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
+    return Stmt.VarDeclStmt(name.lexeme, typeName, ptrElem, initExpr = init, isConst = true, pos = pos)
+  }
+
+  private fun isFlatVariableDeclarationStart(): Boolean {
+    val first = peek()
+    val second = peek(1)
+    if (first.type != TokenType.IDENT) return false
+    if (first.lexeme == "int" && second.type == TokenType.LPAREN &&
+      peek(2).type == TokenType.INT_LIT && peek(3).type == TokenType.RPAREN &&
+      peek(4).type == TokenType.IDENT
+    ) {
+      return true
+    }
+    return second.type == TokenType.IDENT && (first.lexeme in KNOWN_TYPES || first.lexeme in enumNames)
+  }
+
+  private fun parseFlatVariableDeclaration(pos: SourcePos): Stmt.VarDeclStmt {
+    val (typeName, ptrElem) = parseDeclaredType()
+    val name = expect(TokenType.IDENT, "E201", "thiếu tên biến")
+    var arraySize: Int? = null
+    if (match(TokenType.LBRACKET)) {
+      arraySize = expect(TokenType.INT_LIT, "E201", "kích thước mảng phải là số nguyên").intVal.toInt()
+      expect(TokenType.RBRACKET, "E201")
+    }
+    val init = if (match(TokenType.ASSIGN)) parseExpr() else null
+    consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
+    return Stmt.VarDeclStmt(name.lexeme, typeName, ptrElem, arraySize, init, pos = pos)
+  }
+
+  private fun parseDeclaredType(): Pair<String, String?> {
+    val type = expect(TokenType.IDENT, "E201", "thiếu kiểu dữ liệu")
+    var ptrElem: String? = null
+    if (type.lexeme == "ptr" && match(TokenType.LT)) {
+      ptrElem = expect(TokenType.IDENT, "E201", "thiếu kiểu phần tử ptr").lexeme
+      expect(TokenType.GT, "E201")
+    }
+    var typeName = type.lexeme
+    if (type.lexeme == "int" && match(TokenType.LPAREN)) {
+      val bits = expect(TokenType.INT_LIT, "E201", "int(n) cần n nguyên").intVal
+      expect(TokenType.RPAREN, "E201")
+      typeName = "int($bits)"
+    }
+    return typeName to ptrElem
+  }
+
   private fun parseIidStatement(inLoop: Boolean, inSb: Boolean, isSdppCtx: Boolean): Stmt {
     val iidTok = advance() // iid
     val pos = SourcePos(iidTok.line, iidTok.col, fileName)
@@ -1250,12 +1553,7 @@ class SdParser(
 
     // Variable declaration: sta(type name) or sta(type name[N]) or sta(ptr<T> name)
     if (isTypeDeclInsideSta()) {
-      val typeName = advance().lexeme
-      var ptrElem: String? = null
-      if (typeName == "ptr" && match(TokenType.LT)) {
-        ptrElem = expect(TokenType.IDENT, "E202").lexeme
-        expect(TokenType.GT, "E202")
-      }
+      val (typeName, ptrElem) = parseDeclaredType()
       val varName = expect(TokenType.IDENT, "E202", "thiếu tên biến").lexeme
       var arrSize: Int? = null
       if (match(TokenType.LBRACKET)) {
@@ -1324,6 +1622,12 @@ class SdParser(
     val t1 = peek(1)
     if (t0.type != TokenType.IDENT) return false
     if (t0.lexeme == "ptr" && t1.type == TokenType.LT) return true
+    if (t0.lexeme == "int" && t1.type == TokenType.LPAREN &&
+      peek(2).type == TokenType.INT_LIT && peek(3).type == TokenType.RPAREN &&
+      peek(4).type == TokenType.IDENT
+    ) {
+      return true
+    }
     if (t0.lexeme in KNOWN_TYPES && t1.type == TokenType.IDENT) return true
     // Custom struct type: <StructName> <varName>
     if (t1.type == TokenType.IDENT) return true
@@ -1534,12 +1838,7 @@ class SdParser(
 
   private fun parseIptEdtDecl(pos: SourcePos): Stmt.VarDeclStmt {
     advance(); advance() // iptedt .
-    val typeTok = expect(TokenType.IDENT, "E202")
-    var ptrElem: String? = null
-    if (typeTok.lexeme == "ptr" && match(TokenType.LT)) {
-      ptrElem = expect(TokenType.IDENT, "E202").lexeme
-      expect(TokenType.GT, "E202")
-    }
+    val (typeName, ptrElem) = parseDeclaredType()
     val nameTok = expect(TokenType.IDENT, "E202", "thiếu tên biến")
     var isBorrowed = false
     if (match(TokenType.COLON_AMP)) {
@@ -1555,7 +1854,7 @@ class SdParser(
       initExpr = parseExpr()
     }
     consumeStatementEnd(requireExplicit = !(inMirror || inAaC || isInsideAutoCloseRegion()))
-    return Stmt.VarDeclStmt(nameTok.lexeme, typeTok.lexeme, ptrElem, arrSize, initExpr, isBorrowed = isBorrowed, pos = pos)
+    return Stmt.VarDeclStmt(nameTok.lexeme, typeName, ptrElem, arrSize, initExpr, isBorrowed = isBorrowed, pos = pos)
   }
 
   private fun parseRefStarFlat(pos: SourcePos): Stmt {
@@ -1666,6 +1965,23 @@ class SdParser(
     if (next.lexeme in activeFlags) {
       advance()
       return
+    }
+    if (executionMode == SdExecutionMode.LENIENT) {
+      val previous = tokens.getOrNull(idx - 1)
+      if (previous != null && (next.type == TokenType.EOF || next.line > previous.line)) {
+        warnings.add(
+          SdDiagnostic(
+            "W307",
+            2,
+            previous.line,
+            previous.col,
+            fileName,
+            "tự thêm chốt cuối lệnh ở chế độ lenient",
+            severity = DiagnosticSeverity.WARNING,
+          )
+        )
+        return
+      }
     }
     if (!requireExplicit) {
       return

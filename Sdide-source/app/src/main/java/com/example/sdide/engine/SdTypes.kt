@@ -8,7 +8,9 @@ sealed class SdType {
   data object FloatType : SdType() { override fun toString() = "float" }
   data object StrType : SdType() { override fun toString() = "str" }
   data object BoolType : SdType() { override fun toString() = "bool" }
+  data class BoundedIntType(val bits: Int) : SdType() { override fun toString() = "int($bits)" }
   data object VoidType : SdType() { override fun toString() = "void" }
+  data object ErrorRefType : SdType() { override fun toString() = "ref*" }
   data class PtrType(val elemType: SdType? = null) : SdType() {
     override fun toString() = if (elemType == null) "ptr" else "ptr<$elemType>"
   }
@@ -16,6 +18,9 @@ sealed class SdType {
     override fun toString() = "$elemType[$size]"
   }
   data class StructType(val name: String, val fields: List<StructField>) : SdType() {
+    override fun toString() = name
+  }
+  data class EnumType(val name: String, val variants: List<String>) : SdType() {
     override fun toString() = name
   }
   data object UnknownType : SdType() { override fun toString() = "unknown" }
@@ -29,7 +34,12 @@ sealed class PtrTarget {
   data class FixedAddrRef(val addr: Long) : PtrTarget()
 }
 
-class MutableBox(var value: SdValue, val type: SdType, val isBorrowed: Boolean = false)
+class MutableBox(
+  var value: SdValue,
+  val type: SdType,
+  val isBorrowed: Boolean = false,
+  val isConst: Boolean = false,
+)
 
 sealed class SdValue {
   data class IntVal(val value: Long) : SdValue() {
@@ -43,6 +53,12 @@ sealed class SdValue {
   }
   data class BoolVal(val value: Boolean) : SdValue() {
     override fun toString() = if (value) "true" else "false"
+  }
+  data class ErrorRefVal(val code: Int) : SdValue() {
+    override fun toString() = "ref*$code"
+  }
+  data class EnumVal(val enumName: String, val variant: String, val ordinal: Int) : SdValue() {
+    override fun toString() = "$enumName.$variant"
   }
   data class PtrVal(val target: PtrTarget?) : SdValue() {
     override fun toString(): String = when (target) {
@@ -71,7 +87,7 @@ object SdTypeUtils {
   const val SAFE_INT_MAX = 1L shl 53 // 2^53 = 9007199254740992L
 
   fun defaultValueFor(type: SdType, structs: Map<String, SdType.StructType>): SdValue = when (type) {
-    SdType.IntType -> SdValue.IntVal(0L)
+    SdType.IntType, is SdType.BoundedIntType -> SdValue.IntVal(0L)
     SdType.FloatType -> SdValue.FloatVal(0.0)
     SdType.StrType -> SdValue.StrVal("")
     SdType.BoolType -> SdValue.BoolVal(false)
@@ -87,6 +103,8 @@ object SdTypeUtils {
       }
       SdValue.StructVal(type.name, map)
     }
+    is SdType.EnumType -> SdValue.EnumVal(type.name, type.variants.firstOrNull().orEmpty(), 0)
+    SdType.ErrorRefType -> SdValue.ErrorRefVal(0)
     SdType.VoidType, SdType.UnknownType -> SdValue.UnitVal
   }
 
@@ -105,6 +123,9 @@ object SdTypeUtils {
   fun isAssignable(target: SdType, source: SdType): Boolean {
     if (target == SdType.UnknownType || source == SdType.UnknownType) return true
     if (target == source) return true
+    if (target is SdType.BoundedIntType && (source == SdType.IntType || source is SdType.BoundedIntType)) return true
+    if (target == SdType.IntType && source is SdType.BoundedIntType) return true
+    if (source == SdType.ErrorRefType) return true
     // Implicit int -> float promotion (Ch 19.2)
     if (target == SdType.FloatType && source == SdType.IntType) return true
     // Naked ptr <-> typed ptr<T>, or sta.alloc returns PtrType(null) assignable to any ptr<T>

@@ -106,7 +106,7 @@ fun CurriculumAndReferenceSheet(
         Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Cú pháp") })
         Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Mã lỗi E/W") })
         Tab(selected = selectedTab == 3, onClick = { selectedTab = 3 }, text = { Text("Thư viện") })
-        Tab(selected = selectedTab == 4, onClick = { selectedTab = 4 }, text = { Text("40 chương") })
+        Tab(selected = selectedTab == 4, onClick = { selectedTab = 4 }, text = { Text("41 chương") })
         Tab(selected = selectedTab == 5, onClick = { selectedTab = 5 }, text = { Text("Workspace") })
       }
 

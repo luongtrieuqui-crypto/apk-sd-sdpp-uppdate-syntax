@@ -83,7 +83,9 @@ object SdProjectArchive {
       }
     }
 
-    require(files.keys.any(::isRunnableSourceFile)) { "Dự án ZIP cần có ít nhất một tệp .sd, .sdpp hoặc .sdall." }
+    require(files.keys.any(::isRunnableSourceFile)) {
+      "Dự án ZIP cần có ít nhất một tệp .sd, .sdpp, .sdall, .sdm hoặc .sdme."
+    }
     val selectedEntry = entryFile?.takeIf { it in files && isRunnableSourceFile(it) }
       ?: files.keys.first(::isRunnableSourceFile)
     return ImportedProject(files, selectedEntry)
@@ -93,12 +95,16 @@ object SdProjectArchive {
     name.endsWith(".sd", ignoreCase = true) ||
       name.endsWith(".sdpp", ignoreCase = true) ||
       name.endsWith(".sdall", ignoreCase = true) ||
+    name.endsWith(".sdm", ignoreCase = true) ||
+    name.endsWith(".sdme", ignoreCase = true) ||
       name.endsWith(".txt", ignoreCase = true)
 
   private fun isRunnableSourceFile(name: String): Boolean =
     name.endsWith(".sd", ignoreCase = true) ||
       name.endsWith(".sdpp", ignoreCase = true) ||
-      name.endsWith(".sdall", ignoreCase = true)
+    name.endsWith(".sdall", ignoreCase = true) ||
+    name.endsWith(".sdm", ignoreCase = true) ||
+    name.endsWith(".sdme", ignoreCase = true)
 
   private fun isSafeFileName(name: String): Boolean =
     name.isNotBlank() &&

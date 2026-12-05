@@ -8,7 +8,7 @@ data class CompilationOutcome(
   val cExportIssue: String? = null,
   val foreignSources: Map<String, String> = emptyMap(),
 ) {
-  val hasErrors: Boolean get() = diagnostics.isNotEmpty()
+  val hasErrors: Boolean get() = diagnostics.any { it.severity == DiagnosticSeverity.ERROR }
 }
 
 data class IdeRunResult(
@@ -28,7 +28,7 @@ object SdIdeEngine {
 
   private fun strictDiagnostics(diagnostics: List<SdDiagnostic>): List<SdDiagnostic> =
     diagnostics.distinct().map { diagnostic ->
-      if (diagnostic.severity == DiagnosticSeverity.WARNING) {
+      if (diagnostic.severity == DiagnosticSeverity.WARNING && diagnostic.code != "W309") {
         diagnostic.copy(
           severity = DiagnosticSeverity.ERROR,
           message = "cảnh báo bị từ chối ở chế độ nghiêm ngặt: ${diagnostic.message}",
@@ -64,6 +64,13 @@ object SdIdeEngine {
   fun compileAndCheck(
     mainFileName: String,
     projectFiles: Map<String, String>,
+  ): CompilationOutcome =
+    compileAndCheckInternal(mainFileName, projectFiles, strictWarnings = true)
+
+  private fun compileAndCheckInternal(
+    mainFileName: String,
+    projectFiles: Map<String, String>,
+    strictWarnings: Boolean,
   ): CompilationOutcome {
     val source = projectFiles[mainFileName] ?: ""
     val warnings = mutableListOf<SdDiagnostic>()
@@ -89,8 +96,15 @@ object SdIdeEngine {
       val semWarnings = analyzer.analyze(unit)
       warnings.addAll(semWarnings)
 
-      val diagnostics = strictDiagnostics(warnings)
-      if (diagnostics.isNotEmpty()) {
+      val hasLenientProgram = when (unit) {
+        is SdCompilationUnit.SingleProgram -> unit.program.executionMode == SdExecutionMode.LENIENT
+        is SdCompilationUnit.SdAllProgram -> unit.compartments.any {
+          it.program.executionMode == SdExecutionMode.LENIENT
+        }
+      }
+      val diagnostics = if (strictWarnings && !hasLenientProgram) strictDiagnostics(warnings) else warnings
+      val shouldBlock = diagnostics.any { it.severity == DiagnosticSeverity.ERROR }
+      if (shouldBlock) {
         return CompilationOutcome(
           unit = null,
           externalPrograms = emptyMap(),
@@ -106,7 +120,7 @@ object SdIdeEngine {
         return CompilationOutcome(
           unit = unit,
           externalPrograms = parser.importedUnits,
-          diagnostics = emptyList(),
+          diagnostics = diagnostics,
           cSourceCode = null,
           cExportIssue = e.message,
           foreignSources = foreignSources,
@@ -115,15 +129,20 @@ object SdIdeEngine {
       CompilationOutcome(
         unit = unit,
         externalPrograms = parser.importedUnits,
-        diagnostics = emptyList(),
+        diagnostics = diagnostics,
         cSourceCode = cCode,
         foreignSources = foreignSources,
       )
     } catch (e: SdCompileException) {
+      val diagnostics = if (strictWarnings) {
+        strictDiagnostics(warnings + e.diagnostic)
+      } else {
+        warnings + e.diagnostic
+      }
       CompilationOutcome(
         unit = null,
         externalPrograms = emptyMap(),
-        diagnostics = strictDiagnostics(warnings + e.diagnostic),
+        diagnostics = diagnostics,
         cSourceCode = null,
         foreignSources = foreignSources,
       )
@@ -137,7 +156,7 @@ object SdIdeEngine {
     fileBridge: WorkspaceFileBridge = InMemoryFileBridge(),
     debugController: DebugController? = null,
   ): IdeRunResult {
-    val compiled = compileAndCheck(mainFileName, projectFiles)
+    val compiled = compileAndCheckInternal(mainFileName, projectFiles, strictWarnings = false)
     if (compiled.unit == null || compiled.hasErrors) {
       return IdeRunResult(
         success = false,

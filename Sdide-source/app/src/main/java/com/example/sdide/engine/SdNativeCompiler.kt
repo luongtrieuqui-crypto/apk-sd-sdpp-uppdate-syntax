@@ -96,6 +96,31 @@ object SdNativeCompiler {
       is Stmt.FixedAddrSimStmt -> output.add(SdNativeInstruction("ADDR", listOf(statement.name, "0x" + statement.addr.toString(16).uppercase()), statement.pos.line))
       is Stmt.BrkStmt -> output.add(SdNativeInstruction("BREAK", emptyList(), statement.pos.line))
       is Stmt.NxtStmt -> output.add(SdNativeInstruction("CONTINUE", emptyList(), statement.pos.line))
+      is Stmt.RepeatControlStmt -> output.add(
+        SdNativeInstruction(
+          if (statement.isStop) "REPEAT_STOP" else "REPEAT_CONTINUE",
+          listOf(statement.condition?.let(::expr) ?: "true"),
+          statement.pos.line,
+        )
+      )
+      is Stmt.ModeStmt -> output.add(SdNativeInstruction("MODE", listOf(statement.mode.name), statement.pos.line))
+      is Stmt.ForceTransferStmt -> output.add(SdNativeInstruction("FORCE_TRANSFER", listOf("float", "int"), statement.pos.line))
+      is Stmt.AssertStmt -> output.add(SdNativeInstruction("ASSERT", listOf(expr(statement.condition)), statement.pos.line))
+      is Stmt.ResultStmt -> output.add(SdNativeInstruction("RESULT", listOf(statement.name, expr(statement.expression)), statement.pos.line))
+      is Stmt.EnumDeclStmt -> output.add(SdNativeInstruction("ENUM", listOf(statement.name, statement.variants.joinToString(",")), statement.pos.line))
+      is Stmt.MatchStmt -> {
+        output.add(SdNativeInstruction("MATCH_BEGIN", listOf(expr(statement.value)), statement.pos.line))
+        statement.branches.forEach { branch ->
+          output.add(SdNativeInstruction("MATCH_CASE", listOf(branch.value?.let(::expr) ?: "else"), branch.pos.line))
+          emitStatements(branch.body, output)
+        }
+        output.add(SdNativeInstruction("MATCH_END", emptyList(), statement.pos.line))
+      }
+      is Stmt.NcleanStmt -> {
+        output.add(SdNativeInstruction("NCLEAN_BEGIN", listOf(statement.allocations.joinToString(",") { it.name }), statement.pos.line))
+        emitStatements(statement.body, output)
+        output.add(SdNativeInstruction("NCLEAN_END", listOf(statement.cleanupNames.joinToString(",")), statement.pos.line))
+      }
       is Stmt.BoleanStmt -> {
         statement.branches.forEachIndexed { index, branch ->
           val cond = branch.condition?.let(::expr) ?: "true"
@@ -113,6 +138,17 @@ object SdNativeCompiler {
         output.add(SdNativeInstruction("WHILE_BEGIN", listOf(expr(statement.condition)), statement.pos.line))
         emitStatements(statement.body, output)
         output.add(SdNativeInstruction("WHILE_END", emptyList(), statement.pos.line))
+      }
+      is Stmt.RepeatStmt -> {
+        output.add(
+          SdNativeInstruction(
+            "REPEAT_BEGIN",
+            listOf(statement.mode.name, expr(statement.bound), statement.condition?.let(::expr) ?: ""),
+            statement.pos.line,
+          )
+        )
+        emitStatements(statement.body, output)
+        output.add(SdNativeInstruction("REPEAT_END", listOf(statement.mode.name), statement.pos.line))
       }
       is Stmt.SbStmt -> {
         output.add(SdNativeInstruction("SELECT_BEGIN", listOf(statement.targetVar), statement.pos.line))

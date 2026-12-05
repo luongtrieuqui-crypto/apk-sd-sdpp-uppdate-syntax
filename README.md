@@ -87,10 +87,22 @@ chapters 24–30: eight registers, 65,536 word-addressed memory cells, labels,
 data, branches, arithmetic/logic, stack calls, and printed output. The simulator
 does not execute device-native code.
 
-SdM-E (chapters 31–33) and the higher-level Sd++ v11 additions (chapters 34–40)
-are documented in the curriculum catalog but are not yet implemented as
-runtime features. The book's described `sdc` self-hosting compiler and full
-SdM-E/Verilog toolchain are also not included.
+The IDE also recognizes `.sdm` and `.sdme` source files in workspaces and ZIP
+projects and routes **Chạy** to the matching machine. Chapters 31–32 have a
+separate 16-bit SdM-E assembler and bounded simulator: 4,096 words, relative
+branches, 16-bit wraparound, `lh`, stack calls, output, and modeled 2/3-cycle
+instruction costs. A runnable SdM-E loop sample links these chapters back to
+the SdM control-flow chapters. Sd++ v11 Chapters 34–38 run in the interpreter,
+with curriculum samples for `ids.repeat`, `nclean`, bounded `int(n)`,
+`ids.forceTransfer`, `ids.res`, `ok`, `errcode`, `code('A')`/`char(n)`,
+strict/lenient rules, `const`, `ids.assert`, `enum`, and `ids.match`. C99 export
+reports unsupported constructs instead of emitting incomplete code. Chapter
+39 is available as an early Native IR mapping, not executable hardware code;
+Chapter 33's Verilog/RTL toolchain and Chapter 40's JSON/fuzzing toolchain
+remain unimplemented. Module visibility and generic functions from Chapter 38
+remain explicitly specification-only. The sample library is curated and
+runnable; it does not yet contain every code listing in both textbooks. The
+book's described `sdc` self-hosting compiler is also not included.
 
 Chapter 41, **Dùng mã C và Java trong Sd/Sd++**, includes an in-app sample
 showing matched `%C`/`%Java` blocks, typed exports, and language-qualified
@@ -98,10 +110,12 @@ calls. Load the sample from the curriculum and generate C99 to inspect the
 result; the interpreter does not execute foreign-language calls.
 
 Version 9 supports isolated `%C ... %endC` and `%Java ... %endJava` source
-blocks with typed `// sd export:` signatures. C exports can be called from Sd
-and included in generated C99; Java blocks are emitted separately as
-`SdForeignJava.java`. The app interpreter does not execute foreign calls
-(E502), and Java/JNI runtime bridging is not yet implemented.
+blocks with typed `// sd export:` signatures. The equivalent generic form is
+`%language C` or `%language Java`, closed by `%endlanguage`; the older forms
+remain supported. C exports can be called from Sd and included in generated
+C99; Java blocks are emitted separately as `SdForeignJava.java`. The app
+interpreter does not execute foreign calls (E502), and Java/JNI runtime
+bridging is not yet implemented.
 
 To build a debug APK, use Gradle with Android SDK API 36.1 installed:
 

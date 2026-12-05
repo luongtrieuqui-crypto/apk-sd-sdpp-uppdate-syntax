@@ -5,12 +5,19 @@ class SdSemanticAnalyzer(
   private val externalPrograms: Map<String, ProgramNode> = emptyMap(),
 ) {
   val warnings = mutableListOf<SdDiagnostic>()
+  private val repeatResultType = SdType.StructType(
+    "rpr",
+    listOf(StructField("count", SdType.IntType), StructField("why", SdType.StrType)),
+  )
+  private var currentEnums: Map<String, SdType.EnumType> = emptyMap()
+  private var forceTransferEnabled = false
 
   private data class VarSymbol(
     val name: String,
     val type: SdType,
     val pos: SourcePos,
     val isBorrowed: Boolean = false,
+    val isConst: Boolean = false,
     var used: Boolean = false,
   )
 
@@ -113,6 +120,10 @@ class SdSemanticAnalyzer(
     loadedRegs: MutableMap<String, SourcePos>,
     sharedGlobals: Scope?,
   ) {
+    currentEnums = program.mainBody.filterIsInstance<Stmt.EnumDeclStmt>().associate {
+      it.name to SdType.EnumType(it.name, it.variants)
+    }
+    forceTransferEnabled = false
     val importedLibs = program.imports.map { it.name }.toSet()
     val structs = LinkedHashMap<String, SdType.StructType>()
     val functions = LinkedHashMap<String, FnSignature>()
@@ -250,6 +261,7 @@ class SdSemanticAnalyzer(
       globalScope = globalScope,
       loadedRegs = loadedRegs,
       inAaC = program.aacMilestones.isNotEmpty(),
+      executionMode = program.executionMode,
     )
 
     // Register globals
@@ -334,7 +346,53 @@ class SdSemanticAnalyzer(
     }
   }
 
-  private fun markFormattedStringReferences(expr: Expr, scope: Scope) {
+  private fun warning(code: String, pos: SourcePos, message: String): SdDiagnostic =
+    SdDiagnostic(code, 3, pos.line, pos.col, pos.fileName, message, severity = DiagnosticSeverity.WARNING)
+
+  private fun isIntegerType(type: SdType): Boolean =
+    type == SdType.IntType || type is SdType.BoundedIntType
+
+  private fun isAssignableAtMode(target: SdType, source: SdType, pos: SourcePos, ctx: AnalysisCtx): Boolean {
+    if (SdTypeUtils.isAssignable(target, source)) return true
+    if (isIntegerType(target) && source == SdType.FloatType &&
+      (forceTransferEnabled || ctx.executionMode == SdExecutionMode.LENIENT)
+    ) {
+      if (ctx.executionMode == SdExecutionMode.LENIENT && !forceTransferEnabled) {
+        warnings.add(warning("W304", pos, "tự cắt float sang int về 0"))
+      }
+      return true
+    }
+    return false
+  }
+
+  private fun requireBoolean(type: SdType, pos: SourcePos, ctx: AnalysisCtx, context: String) {
+    if (type == SdType.BoolType || type == SdType.UnknownType) return
+    if (ctx.executionMode == SdExecutionMode.LENIENT && (isIntegerType(type) || type == SdType.FloatType)) {
+      warnings.add(warning("W312", pos, "$context dùng số như bool ở chế độ lenient"))
+      return
+    }
+    throw SdCompileException(
+      SdDiagnostic("E303", 3, pos.line, pos.col, fileName, "$context phải là bool, gặp '$type'")
+    )
+  }
+
+  private fun rootVar(expr: Expr): String? = when (expr) {
+    is Expr.VarExpr -> expr.name
+    is Expr.GlobalVarExpr -> expr.name
+    is Expr.MemberExpr -> rootVar(expr.target)
+    is Expr.IndexExpr -> rootVar(expr.target)
+    is Expr.BorrowDerefExpr -> expr.varName
+    is Expr.DerefExpr -> rootVar(expr.ptrExpr)
+    else -> null
+  }
+
+  private fun enumVariant(expr: Expr): String? {
+    val member = expr as? Expr.MemberExpr ?: return null
+    val enumName = (member.target as? Expr.VarExpr)?.name ?: return null
+    return if (enumName in currentEnums) member.field else null
+  }
+
+  private fun markFormattedStringReferences(expr: Expr, scope: Scope, ctx: AnalysisCtx) {
     val template = (expr as? Expr.StrLit)?.value ?: return
     val formatPattern = Regex("""/(?:d|s|f3?|b)\{([^}]*)\}""")
     val identifierPattern = Regex("""[A-Za-z_][A-Za-z0-9_]*""")
@@ -343,7 +401,14 @@ class SdSemanticAnalyzer(
       val expression = format.groupValues[1]
       for (identifier in identifierPattern.findAll(expression)) {
         if (identifier.range.first > 0 && expression[identifier.range.first - 1] == '.') continue
-        scope.resolve(identifier.value)?.used = true
+        val symbol = scope.resolve(identifier.value)
+        if (symbol != null) {
+          symbol.used = true
+        } else if (ctx.inNclean) {
+          throw SdCompileException(
+            SdDiagnostic("E307", 3, expr.pos.line, expr.pos.col, fileName, "biến '${identifier.value}' ngoài space.local trong khối nclean")
+          )
+        }
       }
     }
   }
@@ -401,8 +466,18 @@ class SdSemanticAnalyzer(
         val inner = if (ptrElem != null) resolveTypeName(ptrElem, null, null, structs, pos) else null
         SdType.PtrType(inner)
       }
-      else -> structs[typeName]
-        ?: throw SdCompileException(SdDiagnostic("E301", 3, pos.line, pos.col, fileName, "kiểu dữ liệu chưa khai báo: '$typeName'"))
+      else -> {
+        val boundedBits = Regex("""int\((\d+)\)""").matchEntire(typeName)?.groupValues?.get(1)?.toIntOrNull()
+        when {
+          boundedBits != null && boundedBits in 1..52 -> SdType.BoundedIntType(boundedBits)
+          boundedBits != null -> throw SdCompileException(
+            SdDiagnostic("E303", 3, pos.line, pos.col, fileName, "int(n) yêu cầu 1 <= n <= 52")
+          )
+          typeName in currentEnums -> currentEnums.getValue(typeName)
+          else -> structs[typeName]
+            ?: throw SdCompileException(SdDiagnostic("E301", 3, pos.line, pos.col, fileName, "kiểu dữ liệu chưa khai báo: '$typeName'"))
+        }
+      }
     }
     return if (arrSize != null) SdType.ArrayType(base, arrSize) else base
   }
@@ -422,6 +497,9 @@ class SdSemanticAnalyzer(
     val loadedRegs: MutableMap<String, SourcePos>,
     var inAaC: Boolean = false,
     val inLoop: Boolean = false,
+    val inRepeat: Boolean = false,
+    val inNclean: Boolean = false,
+    val executionMode: SdExecutionMode = SdExecutionMode.STRICT,
     val inSb: Boolean = false,
     val expectedReturnType: SdType = SdType.IntType,
   )
@@ -441,11 +519,11 @@ class SdSemanticAnalyzer(
           val rhsType = inferExprType(stmt.initExpr, scope, ctx)
           if (stmt.isBorrowed) {
             finalType = rhsType
-          } else if (!SdTypeUtils.isAssignable(varType, rhsType)) {
+          } else if (!isAssignableAtMode(varType, rhsType, stmt.pos, ctx)) {
             throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "không thể gán kiểu '$rhsType' cho biến '${stmt.name}' kiểu '$varType'"))
           }
         }
-        scope.declare(VarSymbol(stmt.name, finalType, stmt.pos, isBorrowed = stmt.isBorrowed, used = false))
+        scope.declare(VarSymbol(stmt.name, finalType, stmt.pos, isBorrowed = stmt.isBorrowed, isConst = stmt.isConst, used = false))
       }
 
       is Stmt.AssignStmt -> {
@@ -453,28 +531,45 @@ class SdSemanticAnalyzer(
         if (stmt.target is Expr.VarExpr) {
           val existing = scope.resolve(stmt.target.name)
           if (existing == null) {
-            if (stmt.allowImplicitDecl || ctx.inAaC) {
+            if (stmt.allowImplicitDecl || ctx.inAaC || ctx.executionMode == SdExecutionMode.LENIENT) {
               // Mirror (*m) or AaC infers variable type on first assignment
+              if (ctx.executionMode == SdExecutionMode.LENIENT && !stmt.allowImplicitDecl && !ctx.inAaC) {
+                warnings.add(warning("W303", stmt.pos, "tự khai báo biến '${stmt.target.name}' khi gán lần đầu"))
+              }
               scope.declare(VarSymbol(stmt.target.name, rhsType, stmt.pos, used = false))
               return
             }
-            throw SdCompileException(SdDiagnostic("E301", 3, stmt.pos.line, stmt.pos.col, fileName, "biến '${stmt.target.name}' chưa được khai báo"))
+            val code = if (ctx.inNclean) "E307" else "E301"
+            throw SdCompileException(SdDiagnostic(code, 3, stmt.pos.line, stmt.pos.col, fileName, "biến '${stmt.target.name}' chưa được khai báo trong phạm vi"))
           }
           existing.used = true
-          if (!SdTypeUtils.isAssignable(existing.type, rhsType)) {
+          if (existing.isConst) {
+            throw SdCompileException(SdDiagnostic("E308", 3, stmt.pos.line, stmt.pos.col, fileName, "không thể gán lại hằng const '${stmt.target.name}'"))
+          }
+          if (!isAssignableAtMode(existing.type, rhsType, stmt.pos, ctx)) {
             throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "không thể gán giá trị kiểu '$rhsType' cho biến '${stmt.target.name}' kiểu '${existing.type}'"))
           }
         } else {
+          rootVar(stmt.target)?.let { scope.resolve(it) }?.let { symbol ->
+            if (symbol.isConst) {
+              throw SdCompileException(SdDiagnostic("E308", 3, stmt.pos.line, stmt.pos.col, fileName, "không thể sửa trường hoặc phần tử của hằng const"))
+            }
+          }
           val lhsType = inferExprType(stmt.target, scope, ctx)
-          if (!SdTypeUtils.isAssignable(lhsType, rhsType)) {
+          if (!isAssignableAtMode(lhsType, rhsType, stmt.pos, ctx)) {
             throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "sai kiểu khi gán '$rhsType' vào '$lhsType'"))
           }
         }
       }
 
       is Stmt.IncDecStmt -> {
+        rootVar(stmt.target)?.let { scope.resolve(it) }?.let { symbol ->
+          if (symbol.isConst) {
+            throw SdCompileException(SdDiagnostic("E308", 3, stmt.pos.line, stmt.pos.col, fileName, "không thể thay đổi hằng const"))
+          }
+        }
         val t = inferExprType(stmt.target, scope, ctx)
-        if (t != SdType.IntType && t != SdType.FloatType && t !is SdType.PtrType && t != SdType.UnknownType) {
+        if (!isIntegerType(t) && t != SdType.FloatType && t !is SdType.PtrType && t != SdType.UnknownType) {
           throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "phép ++/-- chỉ áp dụng cho số hoặc con trỏ, không dùng với '$t'"))
         }
       }
@@ -484,7 +579,7 @@ class SdSemanticAnalyzer(
           throw SdCompileException(SdDiagnostic("E205", 3, stmt.pos.line, stmt.pos.col, fileName, "chưa imp*ioprt trước khi dùng lệnh in (pri / ids.pri)", hint = "thêm imp*ioprt.ed hoặc imp*ioprt.$ ở đầu"))
         }
         inferExprType(stmt.expr, scope, ctx)
-        markFormattedStringReferences(stmt.expr, scope)
+        markFormattedStringReferences(stmt.expr, scope, ctx)
       }
 
       is Stmt.IptStmt -> {
@@ -518,6 +613,15 @@ class SdSemanticAnalyzer(
         }
       }
 
+      is Stmt.RepeatControlStmt -> {
+        if (!ctx.inRepeat) {
+          throw SdCompileException(SdDiagnostic("E305", 3, stmt.pos.line, stmt.pos.col, fileName, "lệnh stp/nxt dạng điều kiện chỉ được đặt bên trong ids.repeat"))
+        }
+        stmt.condition?.let {
+          requireBoolean(inferExprType(it, scope, ctx), it.pos, ctx, "điều kiện stp/nxt")
+        }
+      }
+
       is Stmt.BoleanStmt -> {
         var sawElse = false
         for (i in stmt.branches.indices) {
@@ -529,9 +633,7 @@ class SdSemanticAnalyzer(
             sawElse = true
           } else {
             val cType = inferExprType(b.condition, scope, ctx)
-            if (cType != SdType.BoolType && cType != SdType.UnknownType) {
-              throw SdCompileException(SdDiagnostic("E303", 3, b.pos.line, b.pos.col, fileName, "điều kiện bolean phải có kiểu bool, gặp '$cType'"))
-            }
+            requireBoolean(cType, b.pos, ctx, "điều kiện bolean")
           }
           val branchScope = Scope(scope)
           analyzeStatements(b.body, branchScope, ctx)
@@ -543,7 +645,7 @@ class SdSemanticAnalyzer(
         val initValType = inferExprType(stmt.initExpr, scope, ctx)
         if (stmt.initVarType != null) {
           val declType = resolveTypeName(stmt.initVarType, null, null, ctx.structs, stmt.pos)
-          if (!SdTypeUtils.isAssignable(declType, initValType)) {
+          if (!isAssignableAtMode(declType, initValType, stmt.pos, ctx)) {
             throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "kiểu khởi tạo vòng for không khớp"))
           }
           loopScope.declare(VarSymbol(stmt.initVarName, declType, stmt.pos, used = true))
@@ -560,9 +662,7 @@ class SdSemanticAnalyzer(
           }
         }
         val condType = inferExprType(stmt.condition, loopScope, ctx)
-        if (condType != SdType.BoolType && condType != SdType.UnknownType) {
-          throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "điều kiện vòng for phải là bool, gặp '$condType'"))
-        }
+        requireBoolean(condType, stmt.pos, ctx, "điều kiện vòng for")
         analyzeStmt(stmt.stepStmt, loopScope, ctx.copy(inLoop = true))
         analyzeStatements(stmt.body, loopScope, ctx.copy(inLoop = true))
         warnUnusedVars(loopScope)
@@ -570,9 +670,7 @@ class SdSemanticAnalyzer(
 
       is Stmt.WhileStmt -> {
         val condType = inferExprType(stmt.condition, scope, ctx)
-        if (condType != SdType.BoolType && condType != SdType.UnknownType) {
-          throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "điều kiện vòng while phải là bool, gặp '$condType'"))
-        }
+        requireBoolean(condType, stmt.pos, ctx, "điều kiện vòng while")
         // W201 check: are any condition variables modified in body?
         val condVars = collectReadVars(stmt.condition)
         val modifiedVars = collectModifiedVars(stmt.body)
@@ -584,6 +682,122 @@ class SdSemanticAnalyzer(
         val loopScope = Scope(scope)
         analyzeStatements(stmt.body, loopScope, ctx.copy(inLoop = true))
         warnUnusedVars(loopScope)
+      }
+
+      is Stmt.RepeatStmt -> {
+        val boundType = inferExprType(stmt.bound, scope, ctx)
+        if (!isIntegerType(boundType) && boundType != SdType.UnknownType) {
+          throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "giới hạn ids.repeat phải là int, gặp '$boundType'"))
+        }
+        stmt.condition?.let {
+          requireBoolean(inferExprType(it, scope, ctx), it.pos, ctx, "điều kiện cdn.rpr")
+        }
+        if (stmt.mode == Stmt.RepeatMode.MINIMUM && stmt.condition != null) {
+          warnings.add(warning("W309", stmt.pos, "repeat(k) có cdn nhưng không có giới hạn max/after"))
+        }
+        val loopScope = Scope(scope)
+        analyzeStatements(stmt.body, loopScope, ctx.copy(inLoop = true, inRepeat = true))
+        warnUnusedVars(loopScope)
+        val existing = scope.resolve("rpr")
+        if (existing == null) {
+          scope.declare(VarSymbol("rpr", repeatResultType, stmt.pos, used = true))
+        } else if (existing.type != repeatResultType) {
+          throw SdCompileException(SdDiagnostic("E302", 3, stmt.pos.line, stmt.pos.col, fileName, "'rpr' dành riêng cho kết quả của ids.repeat"))
+        }
+      }
+
+      is Stmt.ModeStmt -> {}
+
+      is Stmt.ForceTransferStmt -> {
+        forceTransferEnabled = true
+      }
+
+      is Stmt.AssertStmt -> {
+        requireBoolean(inferExprType(stmt.condition, scope, ctx), stmt.condition.pos, ctx, "điều kiện ids.assert")
+      }
+
+      is Stmt.ResultStmt -> {
+        val resultType = inferExprType(stmt.expression, scope, ctx)
+        val existing = scope.resolve(stmt.name)
+        if (existing == null) {
+          scope.declare(VarSymbol(stmt.name, resultType, stmt.pos, used = false))
+        } else {
+          existing.used = true
+          if (existing.isConst) {
+            throw SdCompileException(SdDiagnostic("E308", 3, stmt.pos.line, stmt.pos.col, fileName, "không thể gán lại hằng const '${stmt.name}'"))
+          }
+          if (!isAssignableAtMode(existing.type, resultType, stmt.pos, ctx)) {
+            throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "ids.res không thể gán '$resultType' cho '${stmt.name}' kiểu '${existing.type}'"))
+          }
+        }
+      }
+
+      is Stmt.EnumDeclStmt -> {
+        if (stmt.variants.isEmpty()) {
+          throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "enum '${stmt.name}' cần ít nhất một giá trị"))
+        }
+      }
+
+      is Stmt.MatchStmt -> {
+        val subjectType = inferExprType(stmt.value, scope, ctx)
+        val seenVariants = mutableSetOf<String>()
+        var hasElse = false
+        for (branch in stmt.branches) {
+          val branchScope = Scope(scope)
+          if (branch.value == null) {
+            hasElse = true
+          } else {
+            val branchType = inferExprType(branch.value, scope, ctx)
+            if (subjectType is SdType.EnumType && branchType != subjectType) {
+              throw SdCompileException(SdDiagnostic("E303", 3, branch.pos.line, branch.pos.col, fileName, "nhánh when phải cùng enum '${subjectType.name}'"))
+            }
+            enumVariant(branch.value)?.let {
+              if (!seenVariants.add(it)) {
+                throw SdCompileException(SdDiagnostic("E302", 3, branch.pos.line, branch.pos.col, fileName, "ids.match lặp nhánh '$it'"))
+              }
+            }
+          }
+          analyzeStatements(branch.body, branchScope, ctx)
+          warnUnusedVars(branchScope)
+        }
+        val exhaustive = hasElse ||
+          (subjectType is SdType.EnumType && subjectType.variants.all { it in seenVariants })
+        if (!exhaustive && ctx.executionMode == SdExecutionMode.STRICT) {
+          throw SdCompileException(SdDiagnostic("E309", 3, stmt.pos.line, stmt.pos.col, fileName, "ids.match chưa bao phủ mọi giá trị; thêm when hoặc else"))
+        }
+      }
+
+      is Stmt.NcleanStmt -> {
+        val allocated = stmt.allocations.map { it.name }.toSet()
+        if (allocated.size != stmt.allocations.size) {
+          throw SdCompileException(SdDiagnostic("E302", 3, stmt.pos.line, stmt.pos.col, fileName, "make.dta khai báo trùng tên con trỏ"))
+        }
+        if ("mem" !in ctx.importedLibs && stmt.allocations.isNotEmpty()) {
+          throw SdCompileException(SdDiagnostic("E205", 3, stmt.pos.line, stmt.pos.col, fileName, "chưa imp*mem.$ trước khi dùng nclean"))
+        }
+        val ncleanScope = Scope(null)
+        for (name in stmt.allowedOuterNames) {
+          val symbol = scope.resolve(name)
+            ?: throw SdCompileException(SdDiagnostic("E301", 3, stmt.pos.line, stmt.pos.col, fileName, "space.local tham chiếu biến chưa khai báo '$name'"))
+          ncleanScope.declare(symbol, errOnDup = false)
+        }
+        for (allocation in stmt.allocations) {
+          val bytesType = inferExprType(allocation.bytes, scope, ctx)
+          if (!isIntegerType(bytesType) && bytesType != SdType.UnknownType) {
+            throw SdCompileException(SdDiagnostic("E303", 3, allocation.pos.line, allocation.pos.col, fileName, "kích thước make.dta phải là số nguyên"))
+          }
+          if (ncleanScope.vars.containsKey(allocation.name)) {
+            throw SdCompileException(SdDiagnostic("E302", 3, allocation.pos.line, allocation.pos.col, fileName, "tên make.dta '${allocation.name}' trùng biến space.local"))
+          }
+          ncleanScope.declare(VarSymbol(allocation.name, SdType.PtrType(null), allocation.pos, used = true))
+        }
+        stmt.cleanupNames.forEach { name ->
+          if (name !in allocated) {
+            throw SdCompileException(SdDiagnostic("E411", 3, stmt.pos.line, stmt.pos.col, fileName, "ed.last chỉ được giải phóng con trỏ do make.dta của khối này cấp phát: '$name'"))
+          }
+        }
+        analyzeStatements(stmt.body, ncleanScope, ctx.copy(inNclean = true))
+        warnUnusedVars(ncleanScope)
       }
 
       is Stmt.SbStmt -> {
@@ -667,18 +881,44 @@ class SdSemanticAnalyzer(
       }
       is Expr.VarExpr -> {
         val sym = scope.resolve(expr.name)
-          ?: throw SdCompileException(SdDiagnostic("E301", 3, expr.pos.line, expr.pos.col, fileName, "biến '${expr.name}' chưa được khai báo"))
+          ?: throw SdCompileException(
+            SdDiagnostic(
+              if (ctx.inNclean) "E307" else "E301",
+              3,
+              expr.pos.line,
+              expr.pos.col,
+              fileName,
+              if (ctx.inNclean) "biến '${expr.name}' ngoài space.local trong khối nclean" else "biến '${expr.name}' chưa được khai báo",
+            )
+          )
         sym.used = true
         sym.type
       }
       is Expr.GlobalVarExpr -> {
-        val sym = ctx.globalScope.resolve(expr.name)
-          ?: throw SdCompileException(SdDiagnostic("E301", 3, expr.pos.line, expr.pos.col, fileName, "biến toàn cục '${expr.name}' chưa được khai báo"))
+        val sym = (if (ctx.inNclean) scope.resolve(expr.name) else ctx.globalScope.resolve(expr.name))
+          ?: throw SdCompileException(
+            SdDiagnostic(
+              if (ctx.inNclean) "E307" else "E301",
+              3,
+              expr.pos.line,
+              expr.pos.col,
+              fileName,
+              if (ctx.inNclean) "biến toàn cục '${expr.name}' ngoài space.local trong khối nclean" else "biến toàn cục '${expr.name}' chưa được khai báo",
+            )
+          )
         sym.used = true
         sym.type
       }
       is Expr.RegExpr -> SdType.UnknownType
       is Expr.MemberExpr -> {
+        val enumName = (expr.target as? Expr.VarExpr)?.name
+        val enumType = enumName?.let(currentEnums::get)
+        if (enumType != null) {
+          if (expr.field !in enumType.variants) {
+            throw SdCompileException(SdDiagnostic("E301", 3, expr.pos.line, expr.pos.col, fileName, "enum '${enumType.name}' không có giá trị '${expr.field}'"))
+          }
+          return enumType
+        }
         val targetT = inferExprType(expr.target, scope, ctx)
         when (targetT) {
           is SdType.StructType -> {
@@ -727,13 +967,11 @@ class SdSemanticAnalyzer(
         val opT = inferExprType(expr.operand, scope, ctx)
         when (expr.op) {
           "not" -> {
-            if (opT != SdType.BoolType && opT != SdType.UnknownType) {
-              throw SdCompileException(SdDiagnostic("E303", 3, expr.pos.line, expr.pos.col, fileName, "'not' cần kiểu bool, gặp '$opT'"))
-            }
+            requireBoolean(opT, expr.pos, ctx, "'not'")
             SdType.BoolType
           }
           "-" -> {
-            if (opT != SdType.IntType && opT != SdType.FloatType && opT != SdType.UnknownType) {
+            if (!isIntegerType(opT) && opT != SdType.FloatType && opT != SdType.UnknownType) {
               throw SdCompileException(SdDiagnostic("E303", 3, expr.pos.line, expr.pos.col, fileName, "toán tử '-' cần kiểu số, gặp '$opT'"))
             }
             opT
@@ -746,26 +984,25 @@ class SdSemanticAnalyzer(
         val rt = inferExprType(expr.right, scope, ctx)
         when (expr.op) {
           "and", "or" -> {
-            if ((lt != SdType.BoolType && lt != SdType.UnknownType) || (rt != SdType.BoolType && rt != SdType.UnknownType)) {
-              throw SdCompileException(SdDiagnostic("E303", 3, expr.pos.line, expr.pos.col, fileName, "phép logic '${expr.op}' chỉ dùng cho bool"))
-            }
+            requireBoolean(lt, expr.left.pos, ctx, "vế trái '${expr.op}'")
+            requireBoolean(rt, expr.right.pos, ctx, "vế phải '${expr.op}'")
             SdType.BoolType
           }
           "==", "!=" -> SdType.BoolType
           "<", "<=", ">", ">=" -> SdType.BoolType
           "+" -> when {
-            lt is SdType.PtrType && rt == SdType.IntType -> lt
+            lt is SdType.PtrType && isIntegerType(rt) -> lt
             lt == SdType.StrType && rt == SdType.StrType -> SdType.StrType
             lt == SdType.FloatType || rt == SdType.FloatType -> SdType.FloatType
             else -> SdType.IntType
           }
           "-", "*", "/" -> when {
-            lt is SdType.PtrType && rt == SdType.IntType && expr.op == "-" -> lt
+            lt is SdType.PtrType && isIntegerType(rt) && expr.op == "-" -> lt
             lt == SdType.FloatType || rt == SdType.FloatType -> SdType.FloatType
             else -> SdType.IntType
           }
           "%" -> {
-            if ((lt != SdType.IntType && lt != SdType.UnknownType) || (rt != SdType.IntType && rt != SdType.UnknownType)) {
+            if ((!isIntegerType(lt) && lt != SdType.UnknownType) || (!isIntegerType(rt) && rt != SdType.UnknownType)) {
               throw SdCompileException(SdDiagnostic("E303", 3, expr.pos.line, expr.pos.col, fileName, "phép chia dư '%' chỉ áp dụng cho kiểu int"))
             }
             SdType.IntType
@@ -785,6 +1022,27 @@ class SdSemanticAnalyzer(
   ): SdType {
     call.args.forEach { inferExprType(it, scope, ctx) }
     val mod = call.module
+    if (mod == null && call.name in setOf("ok", "errcode", "code", "char")) {
+      checkArgCount(call, 1)
+      val argType = inferExprType(call.args.single(), scope, ctx)
+      return when (call.name) {
+        "ok" -> SdType.IntType
+        "errcode" -> SdType.IntType
+        "code" -> {
+          if (argType != SdType.StrType && argType != SdType.UnknownType) {
+            throw SdCompileException(SdDiagnostic("E303", 3, call.pos.line, call.pos.col, fileName, "code cần một ký tự dạng str"))
+          }
+          SdType.IntType
+        }
+        "char" -> {
+          if (!isIntegerType(argType) && argType != SdType.UnknownType) {
+            throw SdCompileException(SdDiagnostic("E303", 3, call.pos.line, call.pos.col, fileName, "char cần mã số nguyên"))
+          }
+          SdType.StrType
+        }
+        else -> SdType.UnknownType
+      }
+    }
     if (mod != null) {
       val foreign = ctx.foreignFunctions[mod to call.name]
       if (foreign != null) {
@@ -983,6 +1241,7 @@ class SdSemanticAnalyzer(
           is Stmt.BoleanStmt -> s.branches.forEach { walk(it.body) }
           is Stmt.ForStmt -> { out.add(s.initVarName); walk(s.body) }
           is Stmt.WhileStmt -> walk(s.body)
+          is Stmt.RepeatStmt -> walk(s.body)
           is Stmt.SbStmt -> s.branches.forEach { walk(it.body) }
           is Stmt.BlockScopeStmt -> walk(s.body)
           else -> {}

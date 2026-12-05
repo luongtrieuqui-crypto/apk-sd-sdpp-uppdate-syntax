@@ -219,7 +219,11 @@ class ProjectRepository(private val context: Context) {
   private fun listCodeFiles(dir: File): List<File> {
     return (dir.listFiles() ?: emptyArray()).filter {
       it.isFile && !it.name.startsWith(".") &&
-        (it.name.endsWith(".sd") || it.name.endsWith(".sdpp") || it.name.endsWith(".sdall") || it.name.endsWith(".txt"))
+        (
+          it.name.endsWith(".sd") || it.name.endsWith(".sdpp") || it.name.endsWith(".sdall") ||
+            it.name.endsWith(".sdm", ignoreCase = true) || it.name.endsWith(".sdme", ignoreCase = true) ||
+            it.name.endsWith(".txt")
+          )
     }
   }
 

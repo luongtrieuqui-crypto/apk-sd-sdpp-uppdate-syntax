@@ -183,6 +183,8 @@ fun IdeScreen(
                 color = MaterialTheme.colorScheme.primary,
               )
               val extBadge = when {
+                state.activeFile.endsWith(".sdme", ignoreCase = true) -> ".sdme"
+                state.activeFile.endsWith(".sdm", ignoreCase = true) -> ".sdm"
                 state.activeFile.endsWith(".sdall") -> ".sdall"
                 state.activeFile.endsWith(".sdpp") -> "Sd++"
                 else -> "Sd 2"
@@ -1033,13 +1035,13 @@ private fun NewFileDialog(
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-          text = "Nhập tên tệp kèm đuôi .sd (Sd 2), .sdpp (Sd++) hoặc .sdall (đa ngăn).",
+          text = "Tệp Sd: .sd, .sdpp, .sdall; máy ảo: .sdm (SdM 32-bit), .sdme (SdM-E 16-bit).",
           style = MaterialTheme.typography.bodyMedium,
         )
         OutlinedTextField(
           value = name,
           onValueChange = { name = it },
-          label = { Text("Ví dụ: tien_ich.sd hoặc main.sdpp") },
+          label = { Text("Ví dụ: tien_ich.sd, main.sdm hoặc main.sdme") },
           singleLine = true,
           modifier = Modifier.fillMaxWidth().testTag("new_file_name_input"),
         )

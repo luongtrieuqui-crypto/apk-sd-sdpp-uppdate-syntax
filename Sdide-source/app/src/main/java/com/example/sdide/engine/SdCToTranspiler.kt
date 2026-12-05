@@ -223,6 +223,14 @@ class SdCToTranspiler {
         emitStmts(s.body, sb, "$indent    ", isMain)
         sb.appendLine("$indent}")
       }
+      is Stmt.RepeatStmt, is Stmt.RepeatControlStmt ->
+        throw SdCExportException("Xuất C99 chưa hỗ trợ ids.repeat; chương trình vẫn chạy được trong interpreter.")
+      is Stmt.ModeStmt, is Stmt.ForceTransferStmt -> {}
+      is Stmt.AssertStmt -> {
+        sb.appendLine("${indent}if (!(${emitExpr(s.condition)})) abort();")
+      }
+      is Stmt.ResultStmt, is Stmt.EnumDeclStmt, is Stmt.MatchStmt, is Stmt.NcleanStmt ->
+        throw SdCExportException("Xuất C99 chưa hỗ trợ đầy đủ cú pháp Sd++ v11 này; chương trình vẫn có thể chạy trong interpreter.")
       is Stmt.SbStmt -> {
         sb.appendLine("${indent}/* ids sb(${s.targetVar}) */")
         sb.appendLine("${indent}while (1) {")

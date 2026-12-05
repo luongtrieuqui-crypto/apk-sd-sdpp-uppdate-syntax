@@ -14,6 +14,10 @@ enum class CompartmentKind {
   SD_CORE, SDPP, REG_ARENA
 }
 
+enum class SdExecutionMode {
+  STRICT, LENIENT
+}
+
 sealed class SdCompilationUnit {
   data class SingleProgram(val program: ProgramNode) : SdCompilationUnit()
   data class SdAllProgram(val compartments: List<CompartmentNode>) : SdCompilationUnit()
@@ -43,6 +47,7 @@ data class ProgramNode(
   val mainBody: List<Stmt>,
   val mainPos: SourcePos,
   val hasExplicitMain: Boolean = true,
+  val executionMode: SdExecutionMode = SdExecutionMode.STRICT,
 )
 
 data class ImportDecl(
@@ -117,6 +122,7 @@ sealed class Stmt {
     val initExpr: Expr? = null,
     val isBorrowed: Boolean = false,
     val isInferred: Boolean = false,
+    val isConst: Boolean = false,
     override val pos: SourcePos,
   ) : Stmt()
 
@@ -185,6 +191,72 @@ sealed class Stmt {
 
   data class WhileStmt(
     val condition: Expr,
+    val body: List<Stmt>,
+    override val pos: SourcePos,
+  ) : Stmt()
+
+  enum class RepeatMode { MINIMUM, MAXIMUM, AFTER }
+
+  data class RepeatStmt(
+    val mode: RepeatMode,
+    val bound: Expr,
+    val condition: Expr?,
+    val body: List<Stmt>,
+    override val pos: SourcePos,
+  ) : Stmt()
+
+  data class RepeatControlStmt(
+    val isStop: Boolean,
+    val condition: Expr?,
+    override val pos: SourcePos,
+  ) : Stmt()
+
+  data class ForceTransferStmt(override val pos: SourcePos) : Stmt()
+
+  data class ModeStmt(
+    val mode: SdExecutionMode,
+    override val pos: SourcePos,
+  ) : Stmt()
+
+  data class AssertStmt(
+    val condition: Expr,
+    override val pos: SourcePos,
+  ) : Stmt()
+
+  data class ResultStmt(
+    val name: String,
+    val expression: Expr,
+    override val pos: SourcePos,
+  ) : Stmt()
+
+  data class EnumDeclStmt(
+    val name: String,
+    val variants: List<String>,
+    override val pos: SourcePos,
+  ) : Stmt()
+
+  data class MatchBranch(
+    val value: Expr?,
+    val body: List<Stmt>,
+    val pos: SourcePos,
+  )
+
+  data class MatchStmt(
+    val value: Expr,
+    val branches: List<MatchBranch>,
+    override val pos: SourcePos,
+  ) : Stmt()
+
+  data class NcleanAllocation(
+    val name: String,
+    val bytes: Expr,
+    val pos: SourcePos,
+  )
+
+  data class NcleanStmt(
+    val allocations: List<NcleanAllocation>,
+    val allowedOuterNames: List<String>,
+    val cleanupNames: List<String>,
     val body: List<Stmt>,
     override val pos: SourcePos,
   ) : Stmt()
