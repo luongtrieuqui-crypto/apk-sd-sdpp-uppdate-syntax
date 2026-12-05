@@ -17,6 +17,7 @@ import com.example.sdide.engine.DrawRectCmd
 import com.example.sdide.engine.SdDiagnostic
 import com.example.sdide.engine.SdIdeEngine
 import com.example.sdide.engine.SdMachineTarget
+import com.example.sdide.engine.SdRegisterNames
 import com.example.sdide.engine.StdinProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,6 +60,8 @@ data class IdeUiState(
   val lastRunSucceeded: Boolean? = null,
   val debugSnapshot: DebugSnapshot? = null,
   val cSourceCode: String? = null,
+  val cExportIssue: String? = null,
+  val foreignSources: Map<String, String> = emptyMap(),
   val drawCommands: List<DrawRectCmd> = emptyList(),
   val activeTab: WorkbenchTab = WorkbenchTab.CONSOLE,
   val scrollToLineRequest: Pair<Int, Long>? = null,
@@ -172,6 +175,26 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
 
   fun insertSnippet(snippet: SymbolSnippet) {
     onEditorValueChange(insertSymbolIntoTextField(_uiState.value.editorValue, snippet))
+  }
+
+  fun insertCustomRegisterAtCursor(name: String, initialValue: String): String? {
+    val registerName = name.trim()
+    val value = initialValue.trim()
+    if (!SdRegisterNames.isValid(registerName) || registerName in SdRegisterNames.builtIns) {
+      return "Dùng tên dạng name_xN (ví dụ work_x1) hoặc 0Tenx (ví dụ 0Workx)."
+    }
+    if (value.isBlank()) return "Hãy nhập giá trị khởi tạo."
+
+    val editor = _uiState.value.editorValue
+    val start = editor.selection.min
+    val end = editor.selection.max
+    val prefix = if (start > 0 && editor.text[start - 1] != '\n') "\n" else ""
+    val suffix = if (end < editor.text.length && editor.text[end] != '\n') "\n" else ""
+    val statement = "#{ #sdbin: $registerName[$value] #}#"
+    val insertion = "$prefix$statement$suffix"
+    val updated = editor.text.replaceRange(start, end, insertion)
+    onEditorValueChange(TextFieldValue(updated, TextRange(start + prefix.length + statement.length)))
+    return null
   }
 
   fun switchFile(fileName: String) {
@@ -426,6 +449,8 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
       it.copy(
         diagnostics = res.diagnostics,
         cSourceCode = res.cSourceCode,
+        cExportIssue = res.cExportIssue,
+        foreignSources = res.foreignSources,
       )
     }
   }
@@ -651,19 +676,26 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
           lastExitCode = if (result.success) result.exitCode else null,
           lastRunSucceeded = result.success,
           debugSnapshot = result.finalSnapshot ?: it.debugSnapshot,
-          cSourceCode = result.cSourceCode ?: it.cSourceCode,
+          cSourceCode = result.cSourceCode,
+          cExportIssue = result.cExportIssue,
+          foreignSources = result.foreignSources,
           drawCommands = result.drawCommands,
           activeTab = nextTab,
         )
+      }
+      if (activeInteractiveStdinQueue === stdinQueue) {
+        activeInteractiveStdinQueue = null
       }
     }
   }
 
   fun submitInteractiveStdin(inputLine: String) {
+    val queue = activeInteractiveStdinQueue ?: return
+    if (!_uiState.value.isRunning) return
+    queue.offer(inputLine)
     _uiState.update {
-      it.copy(consoleOutput = it.consoleOutput + "> $inputLine\n")
+      if (it.isRunning) it.copy(consoleOutput = it.consoleOutput + "> $inputLine\n") else it
     }
-    activeInteractiveStdinQueue?.offer(inputLine)
   }
 
   fun debugStepInto() {
@@ -685,6 +717,7 @@ class SdIdeViewModel(application: Application) : AndroidViewModel(application) {
     activeDebugController?.sendCommand(DebugCommand.STOP)
     runJob?.cancel()
     activeInteractiveStdinQueue?.clear()
+    activeInteractiveStdinQueue = null
     _uiState.update {
       it.copy(
         isRunning = false,

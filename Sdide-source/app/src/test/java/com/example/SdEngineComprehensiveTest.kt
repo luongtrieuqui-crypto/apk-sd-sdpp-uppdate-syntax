@@ -180,6 +180,51 @@ class SdEngineComprehensiveTest {
   }
 
   @Test
+  fun strictCompilationRejectsWarningsWithoutProducingOutput() {
+    val result = SdIdeEngine.compileAndCheck(
+      "strict.sdpp",
+      mapOf(
+        "strict.sdpp" to """
+        ssta {
+            iptedt.int unused = 7 $
+            ref*0 $:
+        } ##
+        """.trimIndent(),
+      ),
+    )
+
+    assertTrue(result.hasErrors)
+    assertTrue(hasCode(result.diagnostics, "W301"))
+    assertTrue(result.diagnostics.all { it.severity == DiagnosticSeverity.ERROR })
+    assertEquals(null, result.cSourceCode)
+  }
+
+  @Test
+  fun memoryCollectionReclaimsOnlyUnreachableHeapBlocks() {
+    val result = runSingle(
+      fileName = "collect.sdpp",
+      code = """
+      ssta {
+          imp*ioprt.$
+          imp*mem.$
+          iptedt.ptr<int> keep = sta.alloc(1) $
+          *(keep) = 7 $
+          mem.alloc(2) $
+          iptedt.int reclaimed = mem.collect() $
+          ids.pri: "/d{reclaimed}-/d{*(keep)}" $
+          ref*0 $:
+      } ##
+      """.trimIndent(),
+    )
+
+    assertTrue(result.diagnostics.joinToString { it.format() }, result.success)
+    assertEquals("2-7\n", result.output)
+    assertTrue(result.finalSnapshot?.heapBlocks?.size == 1)
+    assertEquals(null, result.cSourceCode)
+    assertTrue(result.cExportIssue?.contains("mem.collect()") == true)
+  }
+
+  @Test
   fun testHardHaltE409AndRegisterE220AndE218() {
     val hardHalt = runSingle(
       fileName = "halt.sdpp",

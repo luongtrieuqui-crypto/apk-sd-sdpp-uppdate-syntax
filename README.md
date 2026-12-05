@@ -3,14 +3,16 @@
 The original APK is preserved as `SD-SDPP-Fix-20261120-Android.apk`.
 The Android Studio source project is in [`Sdide-source/`](./Sdide-source/).
 
-The IDE provides an Sd / Sd++ interpreter, diagnostics, step debugging, syntax
-templates, contextual keyword/built-in completion, and an `sdc -S` C99 source
-transpiler. A limited native backend also emits raw CPU instruction bytes for
+The IDE provides an Sd / Sd++ interpreter, strict diagnostics, step debugging,
+syntax templates, contextual keyword/built-in completion, and an `sdc -S` C99
+source transpiler. A limited native backend also emits raw CPU instruction bytes for
 ARM64, ARMv7, x86-64, and x86 when a standalone `main` returns a constant
 integer expression. This output is not an ELF executable and is not loaded by
 the APK; normal program execution continues through the in-app interpreter.
-The C99 transpiler output is source code, and native code-generation backends
-for Rust, Go, Lua, assembly, Kotlin, or C++ are not included.
+The C99 transpiler output is source code. The app does not claim to generate
+Rust, Go, Lua, assembly, Kotlin, or C++ programs. The separate Rust core under
+`Sdide-source/sd-core` currently provides strict diagnostic gating and safe
+Heap/collector primitives; it is not yet integrated into the Android runtime.
 
 The APK also includes `Project Mini` from `Project_Mini.zip`. Its C module bus
 is compiled with the Android NDK and exposed through JNI. The app toolbar has
@@ -20,13 +22,13 @@ The native library is packaged for arm64-v8a, armeabi-v7a, x86, and x86_64.
 The editor also includes automatic indentation, literal find/replace in the
 active file, and validated line navigation.
 
-## Source backend status
+## Compiler and source export status
 
-Version 3.0 adds source/export targets for C99, Rust, Go, Lua, Assembly,
-Kotlin, and C++. These targets emit source or an intermediate representation
-for external toolchains. They do not bundle Android/desktop compilers for every
-language and do not claim to produce executable machine code for them inside
-the APK.
+Only C99 is currently exported from the Android IDE. The previous Rust, Go,
+Lua, Assembly, Kotlin, and C++ options only wrapped C99 text and have been
+removed rather than presented as translations. The Rust core is being migrated
+incrementally; validate its standalone primitives with
+`cargo test --manifest-path Sdide-source/sd-core/Cargo.toml`.
 
 ## Ecosystem v4
 
@@ -36,14 +38,14 @@ Runtime implementations include math/geometry, string transforms, array
 operations, JSON normalization, file bridge operations, random/platform data,
 and memory helpers. The debugger exposes call frames, locals/globals, heap
 blocks, registers, breakpoints, step-in, step-over, continue, stop, and live
-diagnostics. Generated backend source remains an export feature; native
-machine code for every external language is not bundled.
+diagnostics. Only the C99 exporter is currently exposed; native machine code for external
+languages is not bundled.
 
 ## Sd/Sd++ self-hosting v5
 
 Version 5 compiles the Sd/Sd++ AST directly into a native-style instruction
 module and disassembly wordcode. This path does not depend on C99 as an
-intermediate format. The IDE includes the complete 23-chapter book catalog and
+intermediate format. The IDE includes the searchable v11 book catalog and
 workspace packages for I/O, math, strings, memory, files, system, arrays,
 JSON, drawing, and Project Mini. Native IR is displayed with every function,
 statement, branch, loop, register, Heap, and scope operation represented.
@@ -54,6 +56,52 @@ Version 6 (`6.0-sd-studio`) adds validated ZIP project import/export, active-fil
 find and replace, and line navigation. The debug APK builds for arm64-v8a,
 armeabi-v7a, x86, and x86_64. Raw CPU bytes remain a limited inspection/export
 feature; normal Sd/Sd++ programs run in the in-app interpreter.
+
+## Sd/Sd++ Studio v7
+
+The Android IDE supports user-defined simulated registers such as `work_x1`
+and `0Workx`, alongside the built-in `0Ax`–`0Dx` registers. The debugger displays registers
+in a scrollable grid, and its create-register action inserts a register load
+at the editor cursor. Register blocks can contain up to 256 entries. These
+registers are virtual and do not access the device CPU.
+
+The workbench console accepts interactive stdin while a program runs, focuses
+on prompts, supports input history, and remains accessible with the keyboard
+open. The C99 transpiler uses dynamic register storage for custom names; normal
+program execution continues in the interpreter.
+
+Compilation rejects every diagnostic, including warnings. The simulated Heap
+supports `mem.collect()` and automatically scans/reclaims unreachable blocks
+before reporting an allocation limit. The book catalog documents decentralization,
+automatic memory, and the project's strict/safe design principles.
+The C99 exporter refuses programs using `mem.collect()` until it can preserve
+the interpreter's collection semantics; those programs remain runnable in the
+interpreter.
+
+## Sd/Sd++ v11 and SdM Studio v8
+
+The searchable curriculum now lists chapters 1–41 from the v11 book and marks
+which material is executable in the app. **Máy SdM v11** in the overflow menu
+provides a separate assembler and bounded 32-bit virtual-machine simulator for
+chapters 24–30: eight registers, 65,536 word-addressed memory cells, labels,
+data, branches, arithmetic/logic, stack calls, and printed output. The simulator
+does not execute device-native code.
+
+SdM-E (chapters 31–33) and the higher-level Sd++ v11 additions (chapters 34–40)
+are documented in the curriculum catalog but are not yet implemented as
+runtime features. The book's described `sdc` self-hosting compiler and full
+SdM-E/Verilog toolchain are also not included.
+
+Chapter 41, **Dùng mã C và Java trong Sd/Sd++**, includes an in-app sample
+showing matched `%C`/`%Java` blocks, typed exports, and language-qualified
+calls. Load the sample from the curriculum and generate C99 to inspect the
+result; the interpreter does not execute foreign-language calls.
+
+Version 9 supports isolated `%C ... %endC` and `%Java ... %endJava` source
+blocks with typed `// sd export:` signatures. C exports can be called from Sd
+and included in generated C99; Java blocks are emitted separately as
+`SdForeignJava.java`. The app interpreter does not execute foreign calls
+(E502), and Java/JNI runtime bridging is not yet implemented.
 
 To build a debug APK, use Gradle with Android SDK API 36.1 installed:
 

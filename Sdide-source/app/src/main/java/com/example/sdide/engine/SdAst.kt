@@ -38,6 +38,7 @@ data class ProgramNode(
   val structs: List<StructDecl> = emptyList(),
   val functions: List<FnDecl> = emptyList(),
   val voids: List<VoidDecl> = emptyList(),
+  val foreignBlocks: List<SdForeignCodeBlock> = emptyList(),
   val defineRenames: Map<String, String> = emptyMap(), // e.g., "pri" -> "in_ra", "main" -> "main"
   val mainBody: List<Stmt>,
   val mainPos: SourcePos,

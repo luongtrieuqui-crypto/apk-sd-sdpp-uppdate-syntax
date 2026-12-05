@@ -13,22 +13,11 @@ class SdBackendGeneratorTest {
   """.trimIndent()
 
   @Test
-  fun `all backend targets produce non-empty source`() {
-    SdTarget.entries.forEach { target ->
-      val output = SdBackendGenerator.generate(target, cSource)
-      assertEquals(target, output.target)
-      assertTrue("$target source was empty", output.source.isNotBlank())
-      val targetMarker = when (target) {
-        SdTarget.C99 -> cSource
-        SdTarget.RUST -> "Rust backend"
-        SdTarget.GO -> "Go backend"
-        SdTarget.LUA -> "Lua backend"
-        SdTarget.ASSEMBLY -> "sd_main"
-        SdTarget.KOTLIN -> "Kotlin backend"
-        SdTarget.CPP -> "C++ backend"
-      }
-      assertTrue("$target source lost target marker", output.source.contains(targetMarker))
-    }
+  fun `C99 is the only backend and preserves generated source`() {
+    val output = SdBackendGenerator.generate(SdTarget.C99, cSource)
+    assertEquals(SdTarget.C99, output.target)
+    assertTrue(output.source.isNotBlank())
+    assertEquals(cSource, output.source)
   }
 
   @Test

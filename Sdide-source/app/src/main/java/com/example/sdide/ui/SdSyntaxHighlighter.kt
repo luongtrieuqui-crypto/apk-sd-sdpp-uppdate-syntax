@@ -7,6 +7,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
+import com.example.sdide.engine.SdRegisterNames
 import com.example.ui.theme.SyntaxColors
 
 object SdSyntaxHighlighter {
@@ -29,8 +30,6 @@ object SdSyntaxHighlighter {
 
   internal val completionWords = (keywords + types + functionsAndLibs).toList()
 
-  private val registers = setOf("0Ax", "0Bx", "0Cx", "0Dx")
-
   fun highlight(text: String, colors: SyntaxColors): AnnotatedString {
     return buildAnnotatedString {
       append(text)
@@ -40,6 +39,30 @@ object SdSyntaxHighlighter {
       val n = text.length
       while (i < n) {
         val c = text[i]
+
+        if (c == '%' && isForeignBlockStart(text, i)) {
+          val openingEnd = text.indexOf('\n', i).let { if (it < 0) n else it }
+          addStyle(SpanStyle(color = colors.flag, fontWeight = FontWeight.Bold), i, openingEnd)
+          val endTag = if (text.substring(i, openingEnd).trim() == "%C") "%endC" else "%endJava"
+          var bodyEnd = n
+          var closingEnd = n
+          var scan = if (openingEnd < n) openingEnd + 1 else n
+          while (scan < n) {
+            val nextNewline = text.indexOf('\n', scan).let { if (it < 0) n else it }
+            if (text.substring(scan, nextNewline).trim() == endTag) {
+              bodyEnd = scan
+              closingEnd = nextNewline
+              addStyle(SpanStyle(color = colors.flag, fontWeight = FontWeight.Bold), scan, closingEnd)
+              break
+            }
+            scan = if (nextNewline < n) nextNewline + 1 else n
+          }
+          if (bodyEnd > openingEnd + 1) {
+            addStyle(SpanStyle(color = colors.normal), openingEnd + 1, bodyEnd)
+          }
+          i = if (closingEnd < n) closingEnd + 1 else n
+          continue
+        }
 
         // 1. Block comments \\* ... *\\ or short comments \\ ... \\
         if (c == '\\' && i + 1 < n && text[i + 1] == '\\') {
@@ -99,6 +122,7 @@ object SdSyntaxHighlighter {
                   continue
                 }
               }
+
             }
             k++
           }
@@ -122,7 +146,7 @@ object SdSyntaxHighlighter {
           continue
         }
 
-        // 6. Numbers, hex, & registers 0Ax..0Dx
+        // 6. Numbers, hex, & simulated registers
         if (c.isDigit()) {
           val start = i
           if (c == '0' && i + 1 < n && (text[i + 1] == 'x' || text[i + 1] == 'X')) {
@@ -131,7 +155,7 @@ object SdSyntaxHighlighter {
           } else if (c == '0' && i + 1 < n && text[i + 1].isLetter()) {
             while (i < n && (text[i].isLetterOrDigit() || text[i] == '_')) i++
             val tok = text.substring(start, i)
-            val color = if (tok in registers) colors.number else colors.normal
+            val color = if (SdRegisterNames.isValid(tok)) colors.number else colors.normal
             addStyle(SpanStyle(color = color, fontWeight = FontWeight.Bold), start, i)
             continue
           } else {
@@ -155,6 +179,7 @@ object SdSyntaxHighlighter {
             word in keywords -> addStyle(SpanStyle(color = colors.keyword, fontWeight = FontWeight.SemiBold), start, i)
             word in types -> addStyle(SpanStyle(color = colors.type, fontWeight = FontWeight.SemiBold), start, i)
             word in functionsAndLibs -> addStyle(SpanStyle(color = colors.function), start, i)
+            SdRegisterNames.isValid(word) -> addStyle(SpanStyle(color = colors.number, fontWeight = FontWeight.Bold), start, i)
           }
           continue
         }
@@ -162,6 +187,16 @@ object SdSyntaxHighlighter {
         i++
       }
     }
+  }
+
+  private fun isForeignBlockStart(text: String, offset: Int): Boolean {
+    val lineStart = text.lastIndexOf('\n', offset - 1) + 1
+    val firstNonWhitespace = (lineStart until text.length).firstOrNull {
+      text[it] != ' ' && text[it] != '\t' && text[it] != '\r'
+    } ?: return false
+    if (firstNonWhitespace != offset) return false
+    val lineEnd = text.indexOf('\n', offset).let { if (it < 0) text.length else it }
+    return text.substring(offset, lineEnd).trim() in setOf("%C", "%Java")
   }
 }
 

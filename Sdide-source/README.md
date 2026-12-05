@@ -23,15 +23,90 @@ View your app in AI Studio: https://ai.studio/apps/c14a841b-f9e8-4421-9a4f-29407
 
 ## Sd / Sd++ capabilities
 
-The Android IDE includes an Sd / Sd++ interpreter, syntax and semantic diagnostics,
-step debugging, and an `sdc -S` transpiler that displays generated C99 source.
+The Android IDE includes an Sd / Sd++ interpreter, strict syntax and semantic
+diagnostics, step debugging, and an `sdc -S` transpiler that displays generated C99 source.
 The C99 output is source code and is not compiled into an executable by the
 transpiler. A separate limited backend emits raw CPU instruction bytes for a
 standalone integer-returning `main`; the app does not load those bytes. The
 project does not bundle Rust, Go, Lua, assembly, Kotlin, or C++ compiler backends.
+Any compiler diagnostic, including a warning, blocks output and execution.
 
 The editor offers keyword and built-in completion while typing, plus insertion
 templates for common Sd / Sd++ constructs.
+
+Version 7 adds custom simulated registers named `name_xN` (for example
+`work_x1`) and `0Namex` (for example `0Workx`) alongside `0Ax`–`0Dx`.
+Register load/nullify blocks support up to
+256 entries, and the debugger shows registers in a scrollable two-column grid.
+Use **Tạo thanh ghi** in the debugger to insert a load statement at the editor
+cursor. These are virtual interpreter registers, not physical CPU registers.
+The generated C backend uses a dynamic register bank for the same names.
+
+The console now includes an interactive stdin field while a program is running.
+It focuses when the program waits for input, supports Enter/Send and Up/Down
+history, and stays visible above the keyboard so input does not cover the
+workbench.
+
+Version 8 adds **Máy SdM v11**, an isolated assembler and bounded simulator for
+the book's 32-bit SdM machine (chapters 24–30). It supports the documented
+registers and word memory, instruction encoding, labels, `dd`, memory access,
+branches, stack calls, and output. Use the overflow menu to open the SdM
+editor, modify the sample, and assemble/run it. This is a virtual-machine
+simulation; it neither generates nor executes native code on the phone.
+
+The searchable book catalog now lists chapters 1–41 and labels implementation
+status. Chapters 31–33 (SdM-E hardware) and chapters 34–40 (new high-level
+Sd++ syntax, strict/lenient modes, and automation) are currently curriculum
+reference only. They are not represented as supported runtime features.
+
+## Foreign-language blocks and typed exports
+
+Foreign blocks are top-level declarations. The opening and closing directives
+must each occupy their own line and match exactly:
+
+```text
+%C
+// sd export: int add(int left, int right)
+int64_t add(int64_t left, int64_t right) { return left + right; }
+%endC
+
+%Java
+// sd export: int add(int left, int right)
+public static long add(long left, long right) { return left + right; }
+%endJava
+
+sta(main){
+  iid: ref* C.add(20 ' 22) ed
+}
+```
+
+`// sd export:` is an explicit, language-neutral ABI declaration written as a
+valid C/Java line comment. Export signatures support `int`, `float`, `bool`,
+`str`, and `void` returns; parameters support the first four. Their C/Java
+types are respectively `int64_t`/`long`, `double`/`double`,
+`bool`/`boolean`, and `const char*`/`String`. Calls must be qualified
+(`C.add(...)` or `Java.add(...)`); unqualified names never resolve to an
+external export. Duplicate exports in the same language, duplicate parameter
+names, collisions with C/Sd functions, and mismatched or nested block markers
+are rejected. An identically named C and Java export is allowed because its
+call-site language is explicit. `%` remains the Sd remainder operator outside
+standalone block-marker lines, and Sd comments are checked before recognizing
+markers.
+
+The C99 exporter includes C blocks and emits qualified `C` calls as normal C
+function calls. `Java` blocks are exposed as a separate generated
+`SdForeignJava.java` source file in the source viewer; Java calls are not yet
+bridged into C, and neither foreign language executes in the app interpreter.
+Attempting to run an exported foreign call reports E502 rather than silently
+skipping it. Java/JNI integration, imported-library foreign blocks, and
+toolchain compilation remain future work; the current feature type-checks
+interfaces and generates source, not a runnable mixed-language APK.
+
+Chapter 41, **Dùng mã C và Java trong Sd/Sd++**, is available in the in-app
+curriculum with a sample project. Load it and generate C99 to see how C exports
+are included and how same-named C/Java exports remain unambiguous through
+`C.` and `Java.` qualifiers. The sample intentionally calls only C: Java source
+is generated separately, and neither language runs in the app interpreter.
 
 ## Editor and tool layout
 
@@ -53,5 +128,18 @@ and can also emit raw CPU instruction bytes for ARM64, ARMv7, x86-64, and x86.
 The current native backend is intentionally limited to a `main` that returns a
 constant integer expression. The raw function bytes are shown for inspection
 or export; the APK does not load or execute generated native code. Native IR
-remains a separate disassembly format, and an executable bytecode VM is not
-implemented yet.
+remains a separate disassembly format, and its executable VM is not implemented.
+The SdM Studio described below is a separate educational virtual machine.
+
+The simulated Heap supports `mem.collect()`, which scans active variables,
+registers, aggregates, and reachable Heap blocks before reclaiming unreachable
+blocks. Allocation pressure invokes the same collector before returning an
+out-of-memory diagnostic. The collector never accesses memory outside the
+SD/SD++ runtime.
+The C99 exporter currently refuses programs using `mem.collect()` rather than
+emit code with different memory semantics; the interpreter still supports them.
+
+The separate Rust crate in `sd-core/` provides strict diagnostic gating and a
+bounded safe Heap implementation as an incremental migration foundation. It is
+not yet wired into the Android app or a complete Rust compiler. Run
+`cargo test --manifest-path sd-core/Cargo.toml` to validate it.

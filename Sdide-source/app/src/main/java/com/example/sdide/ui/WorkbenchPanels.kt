@@ -21,6 +21,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -49,7 +52,9 @@ import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,10 +62,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +82,7 @@ import com.example.sdide.engine.DebugSnapshot
 import com.example.sdide.engine.DiagnosticSeverity
 import com.example.sdide.engine.DrawRectCmd
 import com.example.sdide.engine.SdDiagnostic
+import com.example.sdide.engine.SdRegisterNames
 import com.example.ui.theme.ErrorRose
 import com.example.ui.theme.InfoCyan
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -90,8 +104,13 @@ fun WorkbenchPanel(
   onStepOver: () -> Unit,
   onContinue: () -> Unit,
   onStop: () -> Unit,
+  onInsertRegister: (String, String) -> String?,
   modifier: Modifier = Modifier,
 ) {
+  var showRegisterDialog by remember { mutableStateOf(false) }
+  var registerName by remember { mutableStateOf("work_x1") }
+  var registerInitialValue by remember { mutableStateOf("0") }
+  var registerError by remember { mutableStateOf("") }
   val errorCount = state.diagnostics.count { it.severity == DiagnosticSeverity.ERROR }
   val warnCount = state.diagnostics.count { it.severity == DiagnosticSeverity.WARNING }
 
@@ -168,6 +187,10 @@ fun WorkbenchPanel(
           onStepOver = onStepOver,
           onContinue = onContinue,
           onStop = onStop,
+          onCreateRegister = {
+            registerError = ""
+            showRegisterDialog = true
+          },
         )
         WorkbenchTab.STDIN -> StdinTabContent(
           stdinText = state.stdinText,
@@ -175,6 +198,58 @@ fun WorkbenchPanel(
         )
         WorkbenchTab.DRAW -> DrawPreviewContent(commands = state.drawCommands)
       }
+    }
+
+    if (showRegisterDialog) {
+      AlertDialog(
+        onDismissRequest = { showRegisterDialog = false },
+        title = { Text("Tạo thanh ghi mô phỏng") },
+        text = {
+          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Đặt con trỏ trong thân chương trình; lệnh nạp sẽ được chèn tại vị trí đó.")
+            OutlinedTextField(
+              value = registerName,
+              onValueChange = { registerName = it; registerError = "" },
+              label = { Text("Tên thanh ghi (ví dụ work_x1 hoặc 0Workx)") },
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth().testTag("custom_register_name"),
+            )
+            OutlinedTextField(
+              value = registerInitialValue,
+              onValueChange = { registerInitialValue = it; registerError = "" },
+              label = { Text("Giá trị khởi tạo") },
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth().testTag("custom_register_value"),
+            )
+            if (registerError.isNotBlank()) {
+              Text(registerError, color = ErrorRose, style = MaterialTheme.typography.bodySmall)
+            }
+          }
+        },
+        confirmButton = {
+          TextButton(
+            onClick = {
+              val name = registerName.trim()
+              val value = registerInitialValue.trim()
+              registerError = when {
+                !SdRegisterNames.isValid(name) || name in SdRegisterNames.builtIns ->
+                  "Dùng name_xN (ví dụ work_x1) hoặc 0Tenx (ví dụ 0Workx)."
+                value.isBlank() -> "Hãy nhập giá trị khởi tạo."
+                state.debugSnapshot?.registers?.any { it.name == name } == true ->
+                  "Thanh ghi $name đã có trong trạng thái hiện tại."
+                else -> onInsertRegister(name, value).orEmpty()
+              }
+              if (registerError.isBlank()) showRegisterDialog = false
+            },
+            modifier = Modifier.testTag("create_custom_register"),
+          ) {
+            Text("Chèn vào mã")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { showRegisterDialog = false }) { Text("Hủy") }
+        },
+      )
     }
   }
 }
@@ -190,7 +265,25 @@ private fun ConsoleTabContent(
   onSubmitStdin: (String) -> Unit,
 ) {
   var inlineInput by remember { mutableStateOf("") }
+  var inputHistory by remember { mutableStateOf(emptyList<String>()) }
+  var historyCursor by remember { mutableStateOf(0) }
   val scrollState = rememberScrollState()
+  val inputFocusRequester = remember { FocusRequester() }
+
+  LaunchedEffect(output) {
+    scrollState.animateScrollTo(scrollState.maxValue)
+  }
+  LaunchedEffect(waitingPrompt) {
+    if (waitingPrompt != null) inputFocusRequester.requestFocus()
+  }
+
+  fun submitInput() {
+    if (!isRunning) return
+    onSubmitStdin(inlineInput)
+    inputHistory = (inputHistory + inlineInput).takeLast(50)
+    historyCursor = inputHistory.size
+    inlineInput = ""
+  }
 
   Column(modifier = Modifier.fillMaxSize()) {
     Row(
@@ -228,7 +321,7 @@ private fun ConsoleTabContent(
           }
         } else if (isRunning) {
           Text(
-            text = if (waitingPrompt != null) "Đang chờ nhập '$waitingPrompt'..." else "Đang chạy...",
+            text = if (waitingPrompt != null) "Đang chờ nhập '$waitingPrompt'..." else "Đang chạy · có thể gửi stdin",
             style = MaterialTheme.typography.labelSmall,
             color = WarnAmber,
           )
@@ -243,36 +336,6 @@ private fun ConsoleTabContent(
       }
     }
 
-    if (waitingPrompt != null) {
-      Card(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-      ) {
-        Row(
-          modifier = Modifier.fillMaxWidth().padding(8.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          OutlinedTextField(
-            value = inlineInput,
-            onValueChange = { inlineInput = it },
-            label = { Text("Nhập giá trị cho $waitingPrompt") },
-            singleLine = true,
-            modifier = Modifier.weight(1f).testTag("interactive_stdin_input"),
-          )
-          Button(
-            onClick = {
-              onSubmitStdin(inlineInput)
-              inlineInput = ""
-            },
-            modifier = Modifier.testTag("interactive_stdin_submit"),
-          ) {
-            Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = "Gửi dữ liệu nhập")
-          }
-        }
-      }
-    }
-
     SelectionContainer {
       Text(
         text = output.ifEmpty { "(Chưa có kết quả in ra)" },
@@ -281,11 +344,82 @@ private fun ConsoleTabContent(
         lineHeight = 20.sp,
         color = MaterialTheme.colorScheme.onSurface,
         modifier = Modifier
-          .fillMaxSize()
+          .weight(1f)
+          .fillMaxWidth()
           .verticalScroll(scrollState)
           .padding(horizontal = 12.dp, vertical = 6.dp)
           .testTag("console_output_text"),
       )
+    }
+
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 10.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      OutlinedTextField(
+        value = inlineInput,
+        onValueChange = {
+          inlineInput = it
+          historyCursor = inputHistory.size
+        },
+        enabled = isRunning,
+        label = {
+          Text(
+            when {
+              waitingPrompt != null -> "Nhập cho $waitingPrompt"
+              isRunning -> "Terminal · stdin"
+              else -> "Chạy chương trình có ipt để nhập"
+            },
+          )
+        },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+        keyboardActions = KeyboardActions(onSend = { submitInput() }),
+        modifier = Modifier
+          .weight(1f)
+          .focusRequester(inputFocusRequester)
+          .onPreviewKeyEvent { event ->
+            if (event.type != KeyEventType.KeyUp || !isRunning) {
+              false
+            } else {
+              when (event.key) {
+                Key.Enter -> {
+                  submitInput()
+                  true
+                }
+                Key.DirectionUp -> {
+                  if (inputHistory.isNotEmpty() && historyCursor > 0) {
+                    historyCursor--
+                    inlineInput = inputHistory[historyCursor]
+                  }
+                  true
+                }
+                Key.DirectionDown -> {
+                  if (historyCursor < inputHistory.lastIndex) {
+                    historyCursor++
+                    inlineInput = inputHistory[historyCursor]
+                  } else {
+                    historyCursor = inputHistory.size
+                    inlineInput = ""
+                  }
+                  true
+                }
+                else -> false
+              }
+            }
+          }
+          .testTag("interactive_stdin_input"),
+      )
+      Button(
+        onClick = { submitInput() },
+        enabled = isRunning,
+        modifier = Modifier.testTag("interactive_stdin_submit"),
+      ) {
+        Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = "Gửi dòng nhập")
+      }
     }
   }
 }
@@ -374,6 +508,7 @@ private fun DebuggerTabContent(
   onStepOver: () -> Unit,
   onContinue: () -> Unit,
   onStop: () -> Unit,
+  onCreateRegister: () -> Unit,
 ) {
   Column(modifier = Modifier.fillMaxSize()) {
     // Debug controls toolbar
@@ -431,12 +566,18 @@ private fun DebuggerTabContent(
     }
 
     if (snapshot == null) {
-      Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+      Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+      ) {
         Text(
-          text = "Chạm vào cột số dòng để đặt điểm dừng (chấm đỏ), sau đó nhấn 🐞 để theo dõi biến, Heap 8-byte và 4 thanh ghi 0Ax–0Dx.",
+          text = "Chạm vào cột số dòng để đặt điểm dừng, sau đó chạy gỡ lỗi để theo dõi biến, Heap và thanh ghi mô phỏng.",
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onCreateRegister) { Text("Tạo thanh ghi tùy chỉnh") }
       }
       return
     }
@@ -446,15 +587,23 @@ private fun DebuggerTabContent(
       contentPadding = PaddingValues(12.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      // 1. Virtual Registers 0Ax..0Dx
+      // 1. Virtual registers
       item {
-        Text("Thanh ghi mô phỏng (0Ax–0Dx)", style = MaterialTheme.typography.titleSmall, color = Part3VioletBright)
-        Spacer(Modifier.height(6.dp))
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text("Thanh ghi mô phỏng (${snapshot.registers.size})", style = MaterialTheme.typography.titleSmall, color = Part3VioletBright)
+          TextButton(onClick = onCreateRegister) { Text("Tạo thanh ghi") }
+        }
+      }
+      items(snapshot.registers.chunked(2)) { registerRow ->
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          snapshot.registers.forEach { reg ->
+          registerRow.forEach { reg ->
             Surface(
               modifier = Modifier.weight(1f),
               shape = RoundedCornerShape(8.dp),
@@ -481,6 +630,7 @@ private fun DebuggerTabContent(
               }
             }
           }
+          if (registerRow.size == 1) Spacer(Modifier.weight(1f))
         }
       }
 
@@ -507,9 +657,9 @@ private fun DebuggerTabContent(
                     fontWeight = FontWeight.Bold,
                   )
                   Text(
-                    text = if (hb.freed) "ĐÃ FREE" else "ĐANG CẤP",
+                    text = "ĐANG CẤP",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (hb.freed) ErrorRose else SuccessEmerald,
+                    color = SuccessEmerald,
                   )
                 }
                 Text(

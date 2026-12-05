@@ -37,6 +37,7 @@ object SdLibraryCatalog {
     SdLibraryFunction("str", "str.indexOf(s, sub)", "Vị trí chuỗi con hoặc -1.", "int p = str.indexOf(text, \"Sd\")"),
     SdLibraryFunction("mem", "sta.alloc(n)", "Cấp phát n ô Heap mô phỏng.", "iptedt.ptr<int> p = sta.alloc(4) $"),
     SdLibraryFunction("mem", "sta.free(p)", "Giải phóng Heap.", "sta.free(p)"),
+    SdLibraryFunction("mem", "mem.collect()", "Quét các biến và thanh ghi còn sống, thu hồi vùng Heap không còn được tham chiếu; trả về số ô đã thu hồi.", "int reclaimed = mem.collect()"),
     SdLibraryFunction("mem", "mem.memset(array, value, count)", "Điền giá trị cho mảng.", "mem.memset(a, 0, 10)"),
     SdLibraryFunction("mem", "mem.copy(dest, src, count)", "Sao chép các phần tử mảng.", "mem.copy(a, b, 10)"),
     SdLibraryFunction("file", "file.write(name, content)", "Ghi tệp trong workspace.", "file.write(\"log.txt\", \"ok\")"),

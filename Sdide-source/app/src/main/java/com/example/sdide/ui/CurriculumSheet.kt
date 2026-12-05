@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -105,7 +106,7 @@ fun CurriculumAndReferenceSheet(
         Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Cú pháp") })
         Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Mã lỗi E/W") })
         Tab(selected = selectedTab == 3, onClick = { selectedTab = 3 }, text = { Text("Thư viện") })
-        Tab(selected = selectedTab == 4, onClick = { selectedTab = 4 }, text = { Text("23 chương") })
+        Tab(selected = selectedTab == 4, onClick = { selectedTab = 4 }, text = { Text("40 chương") })
         Tab(selected = selectedTab == 5, onClick = { selectedTab = 5 }, text = { Text("Workspace") })
       }
 
@@ -120,7 +121,7 @@ fun CurriculumAndReferenceSheet(
                 1 -> "Tìm từ khóa cú pháp..."
                 2 -> "Tìm mã lỗi (vd: E205, W201, Heap)..."
                 3 -> "Tìm thư viện (vd: math, str, file, json)..."
-                4 -> "Tìm chương (vd: 16, compiler, Heap)..."
+                4 -> "Tìm chương/định nghĩa (vd: phân quyền, Heap)..."
                 else -> "Tìm workspace thư viện..."
               }
             )
@@ -273,8 +274,14 @@ fun CurriculumAndReferenceSheet(
             searchQuery.isBlank() ||
               it.title.contains(searchQuery, ignoreCase = true) ||
               it.focus.contains(searchQuery, ignoreCase = true) ||
+              it.implementationStatus.contains(searchQuery, ignoreCase = true) ||
               it.phase.contains(searchQuery, ignoreCase = true) ||
               it.number.toString() == searchQuery.trim()
+          }
+          val filteredDefinitions = SdBookCatalog.definitions.filter {
+            searchQuery.isBlank() ||
+              it.term.contains(searchQuery, ignoreCase = true) ||
+              it.definition.contains(searchQuery, ignoreCase = true)
           }
           LazyColumn(
             contentPadding = PaddingValues(16.dp),
@@ -290,6 +297,26 @@ fun CurriculumAndReferenceSheet(
                   Text("Chương ${chapter.number} • ${chapter.phase}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                   Text(chapter.title, style = MaterialTheme.typography.titleSmall)
                   Text(chapter.focus, style = MaterialTheme.typography.bodyMedium)
+                  if (chapter.implementationStatus.isNotBlank()) {
+                    Text(
+                      chapter.implementationStatus,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.secondary,
+                    )
+                  }
+                }
+              }
+            }
+            items(filteredDefinitions) { definition ->
+              Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                  Text("Định nghĩa", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                  Text(definition.term, style = MaterialTheme.typography.titleSmall)
+                  Text(definition.definition, style = MaterialTheme.typography.bodyMedium)
                 }
               }
             }
@@ -325,11 +352,19 @@ fun CurriculumAndReferenceSheet(
 @Composable
 fun CTranspilerDialog(
   cCode: String?,
+  exportIssue: String?,
+  foreignSources: Map<String, String> = emptyMap(),
   onDismiss: () -> Unit,
 ) {
   BackHandler { onDismiss() }
   val context = LocalContext.current
   val scroll = rememberScrollState()
+  var selectedSource by remember { mutableStateOf("C99") }
+  val sourceOptions = buildList {
+    add("C99" to (cCode ?: exportIssue ?: "// Chưa có mã C99 để hiển thị."))
+    foreignSources.forEach { (name, source) -> add(name to source) }
+  }
+  val activeSource = sourceOptions.firstOrNull { it.first == selectedSource } ?: sourceOptions.first()
 
   Dialog(
     onDismissRequest = onDismiss,
@@ -349,21 +384,31 @@ fun CTranspilerDialog(
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
           Column {
-            Text("Mã C99 sinh bởi sdc -S", style = MaterialTheme.typography.titleMedium)
-            Text("Chương 20: Sinh mã nguồn C99, chưa biên dịch thành mã máy", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Mã nguồn Sd / Sd++", style = MaterialTheme.typography.titleMedium)
+            Text("C99 do sdc -S sinh; tệp ngoại ngữ là mã nguồn riêng, chưa chạy trong interpreter", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
           }
           Row {
             IconButton(
+              enabled = activeSource.second.isNotBlank(),
               onClick = {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("sdc C99", cCode ?: ""))
-                Toast.makeText(context, "Đã sao chép mã C", Toast.LENGTH_SHORT).show()
+                cm.setPrimaryClip(ClipData.newPlainText(activeSource.first, activeSource.second))
+                Toast.makeText(context, "Đã sao chép ${activeSource.first}", Toast.LENGTH_SHORT).show()
               },
             ) {
               Icon(Icons.Default.ContentCopy, contentDescription = "Sao chép mã C")
             }
             IconButton(onClick = onDismiss) {
               Icon(Icons.Default.Close, contentDescription = "Đóng")
+            }
+          }
+        }
+        if (sourceOptions.size > 1) {
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(sourceOptions) { (name, _) ->
+              Button(onClick = { selectedSource = name }) {
+                Text(if (selectedSource == name) "✓ $name" else name)
+              }
             }
           }
         }
@@ -375,7 +420,7 @@ fun CTranspilerDialog(
         ) {
           SelectionContainer {
             Text(
-              text = cCode ?: "// Hãy sửa lỗi cú pháp trước khi sinh mã C (sdc -S).",
+              text = activeSource.second,
               fontFamily = JetBrainsMonoFamily,
               fontSize = 12.sp,
               lineHeight = 18.sp,

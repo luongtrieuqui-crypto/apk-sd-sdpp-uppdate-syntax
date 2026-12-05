@@ -29,7 +29,7 @@ imp*str.ed
 """.trimIndent(), "Mở rộng thao tác chuỗi và tìm kiếm."),
     SdLibraryPackage("mem", "Bộ nhớ", """
 imp*mem.ed
-\ sta.alloc, sta.free, mem.memset, mem.copy \\
+\ sta.alloc, sta.free, mem.collect, mem.memset, mem.copy \\
 """.trimIndent(), "Heap mô phỏng, sao chép và điền vùng nhớ."),
     SdLibraryPackage("file", "Tệp", """
 imp*file.ed

@@ -53,6 +53,7 @@ enum class TokenType {
   HASH_LBRACE,  // #{
   RBRACE_HASH,  // }#
   CUSTOM_FLAG,  // e.g. ¥, ¤
+  FOREIGN_BLOCK,
 
   EOF,
 }
@@ -413,7 +414,7 @@ class SdLexer(
       return SdToken(TokenType.INT_LIT, raw.toString(), startLine, startCol, intVal = value, precededByNewline = hadNewline)
     }
 
-    // Check simulated register like 0Ax, 0Bx, 0Cx, 0Dx (or invalid 0Ex)
+    // Keep 0-prefixed names intact so the parser can recognize custom registers.
     if (peek() == '0' && peek(1)?.isLetter() == true) {
       val sb = StringBuilder()
       while (pos < source.length && (peek()!!.isLetterOrDigit() || peek() == '_')) {

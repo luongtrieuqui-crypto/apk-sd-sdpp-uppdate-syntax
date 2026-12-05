@@ -157,7 +157,7 @@ ssta {
       title = "Con trỏ & Bộ nhớ Heap (8 byte)",
       chapter = "Chương 12",
       category = "Sd++ Hiện đại",
-      description = "Cấp phát động sta.alloc, giải tham chiếu con trỏ ptr<int> và thu hồi sta.free.",
+      description = "Cấp phát Heap, thu hồi thủ công hoặc tự động bằng mem.collect() khi vùng nhớ không còn được tham chiếu.",
       entryFile = "heap_demo.sdpp",
       files = linkedMapOf(
         "heap_demo.sdpp" to """
@@ -284,7 +284,7 @@ fn ed
     ),
     SampleProject(
       id = "ch21_registers_aac",
-      title = "Thanh ghi 0Ax–0Dx & AaC (.sdpp)",
+      title = "Thanh ghi tự đặt & AaC (.sdpp)",
       chapter = "Chương 21",
       category = "Phần III: Hệ thống",
       description = "Nạp thanh ghi #sdbin:, triệt tiêu nx{ } và vùng mượn tự động impt*AaC.",
@@ -294,13 +294,13 @@ fn ed
 ssta {
     imp*ioprt.$
 
-    \\ Nap du lieu vao thanh ghi mo phong 0Ax va 0Bx \\
-    #{ #sdbin: 0Ax[42] , 0Bx[58] # }#
-    ids.pri: "Doc 0Ax = /d{0Ax}, 0Bx = /d{0Bx}" $
+    \\ Nap du lieu vao thanh ghi mo phong 0Ax va work_x1 \\
+    #{ #sdbin: 0Ax[42] , work_x1[58] # }#
+    ids.pri: "Doc 0Ax = /d{0Ax}, work_x1 = /d{work_x1}" $
 
     \\ Day ra bien va triet tieu ngay \\
     :p > sdppbin: int a = nx{0Ax} $
-    :p > sdppbin: int b = nx{0Bx} $
+    :p > sdppbin: int b = nx{work_x1} $
     ids.pri: "Tong tu thanh ghi = /d{a + b}" $
 
     \\ Vung AaC tu dong cap phat va thu hoi thanh ghi cho bien muon \\
@@ -372,6 +372,38 @@ sta(main){
         """.trimIndent(),
       ),
     ),
+    SampleProject(
+      id = "ch41_foreign_blocks",
+      title = "Khối C/Java và export có kiểu",
+      chapter = "Chương 41",
+      category = "Phần VIII: Tích hợp ngôn ngữ",
+      description = "So sánh export C/Java cùng tên, gọi C bằng alias và xem source sinh. Interpreter chưa chạy mã ngoại ngữ; hãy dùng chức năng sinh mã C99.",
+      entryFile = "tich_hop.sd",
+      files = linkedMapOf(
+        "tich_hop.sd" to """
+%C
+// sd export: int cong(int trai, int phai)
+int64_t cong(int64_t trai, int64_t phai) {
+    return trai + phai;
+}
+%endC
+
+%Java
+// sd export: int cong(int trai, int phai)
+public static long cong(long trai, long phai) {
+    return trai + phai;
+}
+%endJava
+
+imp*ioprt.ed
+sta(main){
+    iid: sta(int ket_qua) => edt: sta(ket_qua = C.cong(20 ' 22)) ed
+    iid: sta(pri) => "C.cong(20, 22) = /d{ket_qua}" ed
+    iid: ref* 0 ed
+}
+        """.trimIndent(),
+      ),
+    ),
   )
 
   val cheatsheet: List<SyntaxCheatsheetItem> = listOf(
@@ -392,13 +424,21 @@ sta(main){
     SyntaxCheatsheetItem("Sd++", "ids.g: x = 10 ₫", "Biến toàn cục trần chốt bằng cờ ₫"),
     SyntaxCheatsheetItem("Sd++", "ids.pri: \"...\" $", "Lệnh in phẳng Sd++"),
     SyntaxCheatsheetItem("Sd++", "@x  /  *p  /  ptr<int>", "Lấy địa chỉ, giải tham chiếu, con trỏ có kiểu"),
-    SyntaxCheatsheetItem("Sd++", "sta.alloc(n)  /  sta.free(p)", "Cấp phát n ô Heap 8-byte & giải phóng (cần imp*mem.$)"),
+    SyntaxCheatsheetItem("Sd++", "sta.alloc(n) / sta.free(p) / mem.collect()", "Cấp phát, giải phóng hoặc quét và thu hồi vùng Heap không còn được tham chiếu (cần imp*mem.$)"),
     SyntaxCheatsheetItem("Sd++", "ids sb(v){ block đk: ... $$ }", "Khối chọn lọc với transf $, break $ và Reback $$"),
     SyntaxCheatsheetItem("Sd++ 3.0", "defk<ids.end: text \"¥\">{ # } / init ¥", "Định nghĩa và kích hoạt cờ chốt tùy biến"),
     SyntaxCheatsheetItem("Sd++ 3.0", "*m ... :&  /  init.endcomand: \":&\" $", "Vùng Mirror tự suy kiểu / vùng lược cờ"),
-    SyntaxCheatsheetItem("Hệ thống", "#{ #sdbin: 0Ax[val] # }#", "Nạp giá trị vào thanh ghi mô phỏng 0Ax–0Dx"),
+    SyntaxCheatsheetItem("Hệ thống", "#{ #sdbin: 0Ax[val], work_x1[val] # }#", "Nạp giá trị vào thanh ghi mô phỏng; hỗ trợ tên tự đặt 0Tenx hoặc name_xN"),
     SyntaxCheatsheetItem("Hệ thống", ":p > sdppbin: int n = nx{0Ax} $", "Đẩy giá trị thanh ghi ra biến và triệt tiêu thanh ghi"),
     SyntaxCheatsheetItem("Hệ thống", "impt*AaC.bin.ed  /  x:&  /  *m(x)", "Quản lý thanh ghi tự động AaC & tham chiếu mượn"),
     SyntaxCheatsheetItem("Đa ngăn", "start ... ; on ... ; pause ... ; stop ...", "Liên kết nhiều ngăn Sd/Sd++ bằng ; trong tệp .sdall"),
+    SyntaxCheatsheetItem("SdM v11", "sta main; *m; ...; :&; ed", "Khung mã máy bắt đầu ở ô 0; dạng gọn nằm giữa *m và :&"),
+    SyntaxCheatsheetItem("SdM v11", "mv r1,5  /  ad r1,r2  /  ai r1,-1", "Nạp immediate, cộng thanh ghi và cộng hằng có dấu"),
+    SyntaxCheatsheetItem("SdM v11", "ld r1,[r2+0]  /  st [r2+1],r1", "Đọc/ghi một từ 32-bit qua địa chỉ trong thanh ghi"),
+    SyntaxCheatsheetItem("SdM v11", "lp: ... jn r1,lp  /  jm done", "Nhãn và nhảy trực tiếp để dựng rẽ nhánh hoặc vòng lặp"),
+    SyntaxCheatsheetItem("SdM v11", "cl ham  /  rt  /  ps lr  /  pp lr", "Gọi hàm qua lr; bảo toàn thanh ghi bằng ngăn xếp sp"),
+    SyntaxCheatsheetItem("SdM v11", "numbers:  dd 4,7,1", "Đặt từ dữ liệu liên tiếp trong bộ nhớ chương trình"),
+    SyntaxCheatsheetItem("Ngoại ngữ", "%C ... %endC  /  %Java ... %endJava", "Khối mã nguyên văn được tách khỏi lexer Sd; nhãn ngôn ngữ và dấu đóng phải khớp chính xác"),
+    SyntaxCheatsheetItem("Ngoại ngữ", "// sd export: int cong(int a, int b)", "Khai báo ABI có kiểu trong comment C/Java; gọi từ Sd bằng C.cong(...) hoặc Java.cong(...)"),
   )
 }

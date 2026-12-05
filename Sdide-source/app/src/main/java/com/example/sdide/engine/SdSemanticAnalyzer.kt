@@ -29,6 +29,12 @@ class SdSemanticAnalyzer(
     var used: Boolean = false,
   )
 
+  private data class ForeignSignature(
+    val declaration: SdForeignExport,
+    val params: List<Pair<String, SdType>>,
+    val returnType: SdType,
+  )
+
   private class Scope(val parent: Scope? = null) {
     val vars = LinkedHashMap<String, VarSymbol>()
 
@@ -38,6 +44,7 @@ class SdSemanticAnalyzer(
           SdDiagnostic("E302", 3, sym.pos.line, sym.pos.col, sym.pos.fileName, "trùng tên biến '${sym.name}' trong cùng phạm vi")
         )
       }
+
       vars[sym.name] = sym
       return sym
     }
@@ -113,6 +120,73 @@ class SdSemanticAnalyzer(
     val importedModulesFns = LinkedHashMap<String, Map<String, FnSignature>>()
     val importedModulesVoids = LinkedHashMap<String, Map<String, VoidSignature>>()
     val globalScope = sharedGlobals ?: Scope(null)
+    val foreignFunctions = LinkedHashMap<Pair<String, String>, ForeignSignature>()
+    val foreignLanguages = program.foreignBlocks.map { it.language.tag }.toSet()
+    val ambiguousImports = program.imports.firstOrNull { it.name in foreignLanguages }
+    if (ambiguousImports != null) {
+      throw SdCompileException(
+        SdDiagnostic(
+          "E302",
+          3,
+          ambiguousImports.pos.line,
+          ambiguousImports.pos.col,
+          ambiguousImports.pos.fileName,
+          "tên mô-đun '${ambiguousImports.name}' trùng alias khối ngoại ngữ; dùng alias C/Java dành riêng cho ngôn ngữ",
+        )
+      )
+    }
+
+    for (export in SdForeignSourceGenerator.exportedFunctions(program.foreignBlocks)) {
+      val key = export.language.tag to export.name
+      if (foreignFunctions.containsKey(key)) {
+        throw SdCompileException(
+          SdDiagnostic(
+            "E302",
+            3,
+            export.pos.line,
+            export.pos.col,
+            export.pos.fileName,
+            "trùng export ${export.language.tag}.${export.name}",
+          )
+        )
+      }
+      val returnType = foreignTypeOrNull(export.returnType)
+        ?: throw SdCompileException(
+          SdDiagnostic("E303", 3, export.pos.line, export.pos.col, export.pos.fileName, "kiểu trả về export không hỗ trợ: '${export.returnType}'")
+        )
+      val params = export.parameters.map { parameter ->
+        val type = foreignTypeOrNull(parameter.typeName)
+          ?: throw SdCompileException(
+            SdDiagnostic("E303", 3, export.pos.line, export.pos.col, export.pos.fileName, "kiểu tham số export không hỗ trợ: '${parameter.typeName}'")
+          )
+        if (type == SdType.VoidType) {
+          throw SdCompileException(
+            SdDiagnostic("E303", 3, export.pos.line, export.pos.col, export.pos.fileName, "tham số export không thể có kiểu void")
+          )
+        }
+        parameter.name to type
+      }
+      foreignFunctions[key] = ForeignSignature(export, params, returnType)
+    }
+
+    if (program.foreignBlocks.any { it.language == SdForeignLanguage.C }) {
+      for (export in program.foreignBlocks.flatMap { it.exports }.filter { it.language == SdForeignLanguage.C }) {
+        if (export.name == "main" || program.functions.any { it.name == export.name } ||
+          program.voids.any { it.name == export.name }
+        ) {
+          throw SdCompileException(
+            SdDiagnostic(
+              "E302",
+              3,
+              export.pos.line,
+              export.pos.col,
+              export.pos.fileName,
+              "tên export C '${export.name}' trùng hàm Sd hoặc tên main; hãy đổi tên để liên kết không nhập nhằng",
+            )
+          )
+        }
+      }
+    }
 
     // Register structs first (local + imported)
     for (imp in program.imports) {
@@ -170,6 +244,8 @@ class SdSemanticAnalyzer(
       voids = voids,
       importedFns = importedModulesFns,
       importedVoids = importedModulesVoids,
+      foreignFunctions = foreignFunctions,
+      foreignLanguages = foreignLanguages,
       shortNameOrigins = shortNameOrigins,
       globalScope = globalScope,
       loadedRegs = loadedRegs,
@@ -246,12 +322,6 @@ class SdSemanticAnalyzer(
       }
     }
 
-    // Check W302: sta.alloc without sta.free
-    if (ctx.hasAlloc && !ctx.hasFree) {
-      warnings.add(
-        SdDiagnostic("W302", 3, program.mainPos.line, program.mainPos.col, fileName, "có gọi sta.alloc nhưng chưa thấy gọi sta.free tương ứng (nguy cơ rò rỉ bộ nhớ Heap)", severity = DiagnosticSeverity.WARNING)
-      )
-    }
   }
 
   private fun warnUnusedVars(scope: Scope) {
@@ -260,6 +330,20 @@ class SdSemanticAnalyzer(
         warnings.add(
           SdDiagnostic("W301", 3, sym.pos.line, sym.pos.col, sym.pos.fileName, "biến '${sym.name}' được khai báo nhưng chưa sử dụng", severity = DiagnosticSeverity.WARNING)
         )
+      }
+    }
+  }
+
+  private fun markFormattedStringReferences(expr: Expr, scope: Scope) {
+    val template = (expr as? Expr.StrLit)?.value ?: return
+    val formatPattern = Regex("""/(?:d|s|f3?|b)\{([^}]*)\}""")
+    val identifierPattern = Regex("""[A-Za-z_][A-Za-z0-9_]*""")
+
+    for (format in formatPattern.findAll(template)) {
+      val expression = format.groupValues[1]
+      for (identifier in identifierPattern.findAll(expression)) {
+        if (identifier.range.first > 0 && expression[identifier.range.first - 1] == '.') continue
+        scope.resolve(identifier.value)?.used = true
       }
     }
   }
@@ -331,6 +415,8 @@ class SdSemanticAnalyzer(
     val voids: Map<String, VoidSignature>,
     val importedFns: Map<String, Map<String, FnSignature>>,
     val importedVoids: Map<String, Map<String, VoidSignature>>,
+    val foreignFunctions: Map<Pair<String, String>, ForeignSignature>,
+    val foreignLanguages: Set<String>,
     val shortNameOrigins: Map<String, List<String>>,
     val globalScope: Scope,
     val loadedRegs: MutableMap<String, SourcePos>,
@@ -338,8 +424,6 @@ class SdSemanticAnalyzer(
     val inLoop: Boolean = false,
     val inSb: Boolean = false,
     val expectedReturnType: SdType = SdType.IntType,
-    var hasAlloc: Boolean = false,
-    var hasFree: Boolean = false,
   )
 
   private fun analyzeStatements(stmts: List<Stmt>, scope: Scope, ctx: AnalysisCtx) {
@@ -400,6 +484,7 @@ class SdSemanticAnalyzer(
           throw SdCompileException(SdDiagnostic("E205", 3, stmt.pos.line, stmt.pos.col, fileName, "chưa imp*ioprt trước khi dùng lệnh in (pri / ids.pri)", hint = "thêm imp*ioprt.ed hoặc imp*ioprt.$ ở đầu"))
         }
         inferExprType(stmt.expr, scope, ctx)
+        markFormattedStringReferences(stmt.expr, scope)
       }
 
       is Stmt.IptStmt -> {
@@ -529,7 +614,6 @@ class SdSemanticAnalyzer(
         if ("mem" !in ctx.importedLibs) {
           throw SdCompileException(SdDiagnostic("E205", 3, stmt.pos.line, stmt.pos.col, fileName, "chưa imp*mem.$ trước khi gọi sta.free"))
         }
-        ctx.hasFree = true
         val pType = inferExprType(stmt.ptrExpr, scope, ctx)
         if (pType !is SdType.PtrType && pType != SdType.UnknownType) {
           throw SdCompileException(SdDiagnostic("E303", 3, stmt.pos.line, stmt.pos.col, fileName, "sta.free cần đối số kiểu con trỏ ptr, gặp '$pType'"))
@@ -702,11 +786,25 @@ class SdSemanticAnalyzer(
     call.args.forEach { inferExprType(it, scope, ctx) }
     val mod = call.module
     if (mod != null) {
+      val foreign = ctx.foreignFunctions[mod to call.name]
+      if (foreign != null) {
+        if (foreign.returnType == SdType.VoidType && !allowVoid) {
+          throw SdCompileException(
+            SdDiagnostic("E303", 3, call.pos.line, call.pos.col, fileName, "export void '${mod}.${call.name}' không trả về giá trị")
+          )
+        }
+        checkCallArgs(call, foreign.params, scope, ctx)
+        return foreign.returnType
+      }
+      if (mod in ctx.foreignLanguages) {
+        throw SdCompileException(
+          SdDiagnostic("E301", 3, call.pos.line, call.pos.col, fileName, "khối ${mod} không export hàm '${call.name}'")
+        )
+      }
       if (mod == "sta" && call.name == "alloc") {
         if ("mem" !in ctx.importedLibs) {
           throw SdCompileException(SdDiagnostic("E205", 3, call.pos.line, call.pos.col, fileName, "chưa imp*mem.$ trước khi gọi sta.alloc"))
         }
-        ctx.hasAlloc = true
         checkArgCount(call, 1)
         return SdType.PtrType(null)
       }
@@ -820,6 +918,7 @@ class SdSemanticAnalyzer(
       }
       "mem" -> when (call.name) {
         "memset" -> { checkArgCount(call, 3); SdType.VoidType }
+        "collect" -> { checkArgCount(call, 0); SdType.IntType }
         "alloc" -> { checkArgCount(call, 1); SdType.PtrType(null) }
         "free" -> { checkArgCount(call, 1); SdType.VoidType }
         else -> throw SdCompileException(SdDiagnostic("E301", 3, call.pos.line, call.pos.col, fileName, "thư viện mem không có hàm '${call.name}'"))

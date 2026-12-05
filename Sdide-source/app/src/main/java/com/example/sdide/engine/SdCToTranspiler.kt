@@ -1,5 +1,7 @@
 package com.example.sdide.engine
 
+class SdCExportException(message: String) : RuntimeException(message)
+
 /**
  * Generates equivalent C99 code matching the `sdc -S` transpiler specification in Chapter 20.
  */
@@ -14,6 +16,32 @@ class SdCToTranspiler {
     sb.appendLine("#include <stdbool.h>")
     sb.appendLine("#include <string.h>")
     sb.appendLine("#include <math.h>")
+    sb.appendLine()
+    val cForeignBlocks = when (unit) {
+      is SdCompilationUnit.SingleProgram -> unit.program.foreignBlocks
+      is SdCompilationUnit.SdAllProgram -> unit.compartments.flatMap { it.program.foreignBlocks }
+    }.filter { it.language == SdForeignLanguage.C }
+    cForeignBlocks.forEach { block ->
+      sb.appendLine(block.source)
+      sb.appendLine()
+    }
+    sb.appendLine("typedef struct { const char *name; int64_t value; } SdideRegister;")
+    sb.appendLine("static SdideRegister *sdide_registers = NULL;")
+    sb.appendLine("static size_t sdide_register_count = 0, sdide_register_capacity = 0;")
+    sb.appendLine("static int64_t *sdide_register_value(const char *name) {")
+    sb.appendLine("    for (size_t i = 0; i < sdide_register_count; i++) {")
+    sb.appendLine("        if (strcmp(sdide_registers[i].name, name) == 0) return &sdide_registers[i].value;")
+    sb.appendLine("    }")
+    sb.appendLine("    if (sdide_register_count == sdide_register_capacity) {")
+    sb.appendLine("        size_t next = sdide_register_capacity == 0 ? 8 : sdide_register_capacity * 2;")
+    sb.appendLine("        SdideRegister *grown = realloc(sdide_registers, next * sizeof(*grown));")
+    sb.appendLine("        if (grown == NULL) { fprintf(stderr, \"Het bo nho thanh ghi\\n\"); exit(1); }")
+    sb.appendLine("        sdide_registers = grown; sdide_register_capacity = next;")
+    sb.appendLine("    }")
+    sb.appendLine("    SdideRegister *reg = &sdide_registers[sdide_register_count++];")
+    sb.appendLine("    reg->name = name; reg->value = 0;")
+    sb.appendLine("    return &reg->value;")
+    sb.appendLine("}")
     sb.appendLine()
     sb.appendLine("#define SD_SAFE_MAX (1LL << 53)")
     sb.appendLine("static inline int64_t sd_check_overflow(int64_t v) {")
@@ -50,12 +78,6 @@ class SdCToTranspiler {
   }
 
   private fun emitProgram(prog: ProgramNode, sb: StringBuilder, fnSuffix: String = "") {
-    if (prog.aacMilestones.isNotEmpty() || prog.mainBody.any { it is Stmt.RegLoadStmt }) {
-      sb.appendLine("/* Thanh ghi mo phong CPU: 0Ax..0Dx */")
-      sb.appendLine("static int64_t reg_0Ax = 0, reg_0Bx = 0, reg_0Cx = 0, reg_0Dx = 0;")
-      sb.appendLine()
-    }
-
     for (st in prog.structs) {
       sb.appendLine("typedef struct {")
       for (f in st.fields) {
@@ -222,12 +244,12 @@ class SdCToTranspiler {
         sb.appendLine("$indent}")
       }
       is Stmt.FreeStmt -> sb.appendLine("${indent}free(${emitExpr(s.ptrExpr)});")
-      is Stmt.RegLoadStmt -> sb.appendLine("${indent}reg_${s.regName} = (int64_t)(${emitExpr(s.valueExpr)});")
+      is Stmt.RegLoadStmt -> sb.appendLine("${indent}${emitRegister(s.regName)} = (int64_t)(${emitExpr(s.valueExpr)});")
       is Stmt.RegPushNullifyStmt -> {
         if (s.destVarName != null && s.destVarType != null && s.registers.isNotEmpty()) {
-          sb.appendLine("$indent${mapCType(s.destVarType)} ${s.destVarName} = reg_${s.registers.first()};")
+          sb.appendLine("$indent${mapCType(s.destVarType)} ${s.destVarName} = ${emitRegister(s.registers.first())};")
         }
-        for (r in s.registers) sb.appendLine("${indent}reg_$r = 0;")
+        for (r in s.registers) sb.appendLine("${indent}${emitRegister(r)} = 0;")
       }
       is Stmt.AaCEnterStmt -> sb.appendLine("${indent}/* impt*AaC: quan ly thanh ghi tu dong */")
       is Stmt.HardHaltStmt -> sb.appendLine("${indent}abort(); /* $$ Hard Halt */")
@@ -237,6 +259,9 @@ class SdCToTranspiler {
     }
   }
 
+  private fun emitRegister(name: String): String =
+    "(*sdide_register_value(\"${escapeC(name)}\"))"
+
   private fun emitExpr(e: Expr): String = when (e) {
     is Expr.IntLit -> "${e.value}LL"
     is Expr.FloatLit -> e.value.toString()
@@ -245,7 +270,7 @@ class SdCToTranspiler {
     is Expr.ArrayLit -> "{${e.elements.joinToString(", ") { emitExpr(it) }}}"
     is Expr.VarExpr -> e.name
     is Expr.GlobalVarExpr -> "g_${e.name}"
-    is Expr.RegExpr -> "reg_${e.regName}"
+    is Expr.RegExpr -> emitRegister(e.regName)
     is Expr.MemberExpr -> "${emitExpr(e.target)}.${e.field}"
     is Expr.IndexExpr -> "${emitExpr(e.target)}[${emitExpr(e.index)}]"
     is Expr.AddrOfExpr -> "&(${emitExpr(e.target)})"
@@ -267,9 +292,14 @@ class SdCToTranspiler {
       val args = e.args.joinToString(", ") { emitExpr(it) }
       when {
         e.module == "sta" && e.name == "alloc" -> "malloc((size_t)($args) * 8)"
+        e.module == "mem" && e.name == "collect" ->
+          throw SdCExportException("Xuất C99 chưa hỗ trợ mem.collect(); chương trình vẫn chạy được trong interpreter.")
         e.module == "math" && e.name == "abs" -> "llabs($args)"
         e.module == "math" -> "${e.name}($args)"
         e.module == "str" && e.name == "len" -> "(int64_t)strlen($args)"
+        e.module == "C" -> "${e.name}($args)"
+        e.module == "Java" ->
+          throw SdCExportException("Xuất C99 không thể gọi Java.${e.name}; tệp Java được sinh riêng và cần cầu nối JNI/runtime Java.")
         e.module != null -> "${e.module}_${e.name}($args)"
         else -> "${e.name}($args)"
       }

@@ -16,8 +16,8 @@ android {
     applicationId = "com.example.sdide.projectmini"
     minSdk = 24
     targetSdk = 36
-    versionCode = 6
-    versionName = "6.0-sd-studio"
+    versionCode = 9
+    versionName = "9.0-multilang"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

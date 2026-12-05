@@ -5,8 +5,10 @@ data class CompilationOutcome(
   val externalPrograms: Map<String, ProgramNode>,
   val diagnostics: List<SdDiagnostic>,
   val cSourceCode: String?,
+  val cExportIssue: String? = null,
+  val foreignSources: Map<String, String> = emptyMap(),
 ) {
-  val hasErrors: Boolean get() = diagnostics.any { it.severity == DiagnosticSeverity.ERROR }
+  val hasErrors: Boolean get() = diagnostics.isNotEmpty()
 }
 
 data class IdeRunResult(
@@ -18,9 +20,23 @@ data class IdeRunResult(
   val cSourceCode: String?,
   val drawCommands: List<DrawRectCmd> = emptyList(),
   val terminatedByUser: Boolean = false,
+  val cExportIssue: String? = null,
+  val foreignSources: Map<String, String> = emptyMap(),
 )
 
 object SdIdeEngine {
+
+  private fun strictDiagnostics(diagnostics: List<SdDiagnostic>): List<SdDiagnostic> =
+    diagnostics.distinct().map { diagnostic ->
+      if (diagnostic.severity == DiagnosticSeverity.WARNING) {
+        diagnostic.copy(
+          severity = DiagnosticSeverity.ERROR,
+          message = "cảnh báo bị từ chối ở chế độ nghiêm ngặt: ${diagnostic.message}",
+        )
+      } else {
+        diagnostic
+      }
+    }
 
   fun compileNative(
     mainFileName: String,
@@ -51,9 +67,12 @@ object SdIdeEngine {
   ): CompilationOutcome {
     val source = projectFiles[mainFileName] ?: ""
     val warnings = mutableListOf<SdDiagnostic>()
+    var foreignSources: Map<String, String> = emptyMap()
     return try {
-      val lexRes = SdLexer(source, mainFileName).tokenize()
+      val prepared = SdForeignCodeExtractor.prepare(source, mainFileName)
+      val lexRes = prepared.lexResult
       warnings.addAll(lexRes.warnings)
+      foreignSources = SdForeignSourceGenerator.sources(prepared.foreignBlocks)
 
       val parser = SdParser(
         tokens = lexRes.tokens,
@@ -62,6 +81,7 @@ object SdIdeEngine {
         isExplicitSdppExt = mainFileName.endsWith(".sdpp", ignoreCase = true),
         externalFiles = projectFiles,
         initialWarnings = warnings,
+        foreignCodeBlocks = prepared.foreignBlocks,
       )
       val unit = parser.parseCompilationUnit()
 
@@ -69,19 +89,43 @@ object SdIdeEngine {
       val semWarnings = analyzer.analyze(unit)
       warnings.addAll(semWarnings)
 
-      val cCode = SdCToTranspiler().transpile(unit)
+      val diagnostics = strictDiagnostics(warnings)
+      if (diagnostics.isNotEmpty()) {
+        return CompilationOutcome(
+          unit = null,
+          externalPrograms = emptyMap(),
+          diagnostics = diagnostics,
+          cSourceCode = null,
+          foreignSources = foreignSources,
+        )
+      }
+
+      val cCode = try {
+        SdCToTranspiler().transpile(unit)
+      } catch (e: SdCExportException) {
+        return CompilationOutcome(
+          unit = unit,
+          externalPrograms = parser.importedUnits,
+          diagnostics = emptyList(),
+          cSourceCode = null,
+          cExportIssue = e.message,
+          foreignSources = foreignSources,
+        )
+      }
       CompilationOutcome(
         unit = unit,
         externalPrograms = parser.importedUnits,
-        diagnostics = warnings.distinct(),
+        diagnostics = emptyList(),
         cSourceCode = cCode,
+        foreignSources = foreignSources,
       )
     } catch (e: SdCompileException) {
       CompilationOutcome(
         unit = null,
         externalPrograms = emptyMap(),
-        diagnostics = (warnings + e.diagnostic).distinct(),
+        diagnostics = strictDiagnostics(warnings + e.diagnostic),
         cSourceCode = null,
+        foreignSources = foreignSources,
       )
     }
   }
@@ -102,6 +146,8 @@ object SdIdeEngine {
         diagnostics = compiled.diagnostics,
         finalSnapshot = null,
         cSourceCode = compiled.cSourceCode,
+        cExportIssue = compiled.cExportIssue,
+        foreignSources = compiled.foreignSources,
       )
     }
 
@@ -125,6 +171,8 @@ object SdIdeEngine {
         cSourceCode = compiled.cSourceCode,
         drawCommands = outcome.drawCommands,
         terminatedByUser = outcome.terminatedByUser,
+        cExportIssue = compiled.cExportIssue,
+        foreignSources = compiled.foreignSources,
       )
     } catch (e: SdRuntimeException) {
       allDiags.add(e.diagnostic)
@@ -135,6 +183,8 @@ object SdIdeEngine {
         diagnostics = allDiags.distinct(),
         finalSnapshot = null,
         cSourceCode = compiled.cSourceCode,
+        cExportIssue = compiled.cExportIssue,
+        foreignSources = compiled.foreignSources,
       )
     } catch (e: SdCompileException) {
       allDiags.add(e.diagnostic)
@@ -145,6 +195,8 @@ object SdIdeEngine {
         diagnostics = allDiags.distinct(),
         finalSnapshot = null,
         cSourceCode = compiled.cSourceCode,
+        cExportIssue = compiled.cExportIssue,
+        foreignSources = compiled.foreignSources,
       )
     }
   }

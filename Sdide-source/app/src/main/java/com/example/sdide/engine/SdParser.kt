@@ -8,11 +8,12 @@ class SdParser(
   private val externalFiles: Map<String, String> = emptyMap(),
   private val importStack: Set<String> = emptySet(),
   private val initialWarnings: MutableList<SdDiagnostic> = mutableListOf(),
+  private val foreignCodeBlocks: List<SdForeignCodeBlock> = emptyList(),
 ) {
   companion object {
     val STD_LIBS = setOf("ioprt", "math", "mem", "str", "sys", "file", "draw")
     val RESERVED_FLAGS = setOf("$", "₫", "€", "$$", "#", "##")
-    val VALID_REGISTERS = setOf("0Ax", "0Bx", "0Cx", "0Dx")
+    const val MAX_REGISTERS_PER_BLOCK = 256
     val SWITCH_NAMES = setOf("start", "on", "pause", "off", "stop")
     val KNOWN_TYPES = setOf("int", "float", "str", "bool", "ptr")
   }
@@ -21,6 +22,7 @@ class SdParser(
   val importedUnits: LinkedHashMap<String, ProgramNode> = LinkedHashMap()
 
   private var idx = 0
+  private val parsedForeignBlocks = mutableListOf<SdForeignCodeBlock>()
 
   private fun peek(offset: Int = 0): SdToken {
     val i = idx + offset
@@ -124,6 +126,7 @@ class SdParser(
         externalFiles = externalFiles,
         importStack = importStack,
         initialWarnings = warnings,
+        foreignCodeBlocks = foreignCodeBlocks,
       )
       val comp = subParser.parseOneCompartment(i + 1, permanentAaC, stoppedChain)
       importedUnits.putAll(subParser.importedUnits)
@@ -292,6 +295,10 @@ class SdParser(
 
     while (!check(TokenType.EOF)) {
       val t = peek()
+      if (t.type == TokenType.FOREIGN_BLOCK) {
+        parseForeignBlock()
+        continue
+      }
       if (t.type == TokenType.SEMI) {
         err("E102", t, "dấu ';' không hợp lệ trong chương trình Sd")
       }
@@ -354,6 +361,7 @@ class SdParser(
       structs = structs,
       functions = functions,
       voids = voids,
+      foreignBlocks = parsedForeignBlocks.toList(),
       mainBody = mainBody ?: emptyList(),
       mainPos = mainPos,
       hasExplicitMain = mainBody != null,
@@ -405,6 +413,11 @@ class SdParser(
 
     while (!check(TokenType.RBRACE) && !check(TokenType.EOF) && !check(TokenType.DOUBLE_HASH)) {
       val t = peek()
+
+      if (t.type == TokenType.FOREIGN_BLOCK) {
+        parseForeignBlock()
+        continue
+      }
 
       if (t.type == TokenType.IDENT && t.lexeme in SWITCH_NAMES && peek(1).lexeme in listOf("ssta", "sta")) {
         err("E222", t, "công tắc '${t.lexeme}' phải đặt ngoài khung ssta")
@@ -579,6 +592,7 @@ class SdParser(
       structs = structs,
       functions = functions,
       voids = voids,
+      foreignBlocks = parsedForeignBlocks.toList(),
       defineRenames = defineRenames,
       mainBody = finalMain,
       mainPos = finalMainPos,
@@ -646,6 +660,15 @@ class SdParser(
     return ImportDecl(nameTok.lexeme, isSdppFlag, pos)
   }
 
+  private fun parseForeignBlock() {
+    val token = advance()
+    val blockIndex = token.lexeme.toIntOrNull()
+      ?: err("E223", token, "mã định danh khối ngôn ngữ không hợp lệ")
+    val block = foreignCodeBlocks.getOrNull(blockIndex)
+      ?: err("E223", token, "không tìm thấy nội dung khối ngôn ngữ")
+    parsedForeignBlocks += block
+  }
+
   private fun resolveUserImport(imp: ImportDecl) {
     if (imp.name in STD_LIBS) return
     val candidateSd = "${imp.name}.sd"
@@ -662,7 +685,21 @@ class SdParser(
     if (importedUnits.containsKey(imp.name)) return
 
     val content = externalFiles[targetFile]!!
-    val lexRes = SdLexer(content, targetFile).tokenize()
+    val prepared = SdForeignCodeExtractor.prepare(content, targetFile)
+    if (prepared.foreignBlocks.isNotEmpty()) {
+      val block = prepared.foreignBlocks.first()
+      throw SdCompileException(
+        SdDiagnostic(
+          code = "E223",
+          phase = 1,
+          line = block.pos.line,
+          col = block.pos.col,
+          fileName = targetFile,
+          message = "hiện chỉ cho phép khối ngoại ngữ trong tệp chạy chính, không đặt trong thư viện imp*",
+        )
+      )
+    }
+    val lexRes = prepared.lexResult
     warnings.addAll(lexRes.warnings)
     val subParser = SdParser(
       tokens = lexRes.tokens,
@@ -672,6 +709,7 @@ class SdParser(
       externalFiles = externalFiles,
       importStack = importStack + targetFile,
       initialWarnings = warnings,
+      foreignCodeBlocks = prepared.foreignBlocks,
     )
     val unit = subParser.parseCompilationUnit()
     importedUnits.putAll(subParser.importedUnits)
@@ -989,6 +1027,10 @@ class SdParser(
   private fun parseStatement(inLoop: Boolean, inSb: Boolean, isSdppCtx: Boolean = false): Stmt {
     val t = peek()
     val pos = SourcePos(t.line, t.col, fileName)
+
+    if (t.type == TokenType.FOREIGN_BLOCK) {
+      err("E223", t, "khối ngoại ngữ chỉ được đặt ở cấp khai báo, không nằm trong thân lệnh")
+    }
 
     if (t.type == TokenType.COLON_AMP) {
       err("E213", t, "ranh giới :& đặt sai vị trí")
@@ -1548,10 +1590,6 @@ class SdParser(
 
   private fun parseRegLoadBlock(): List<Stmt> {
     val startTok = advance() // #{
-    val pos = SourcePos(startTok.line, startTok.col, fileName)
-    warnings.add(
-      SdDiagnostic("W205", 2, pos.line, pos.col, fileName, "dùng thanh ghi mô phỏng (0Ax–0Dx)", severity = DiagnosticSeverity.WARNING)
-    )
     if (!match(TokenType.HASH) || !match(TokenType.IDENT, "sdbin")) {
       err("E216", peek(), "trong #{ ... }# phải bắt đầu bằng #sdbin:")
     }
@@ -1559,15 +1597,15 @@ class SdParser(
     val loads = mutableListOf<Stmt.RegLoadStmt>()
     while (!check(TokenType.HASH) && !check(TokenType.RBRACE_HASH) && !check(TokenType.EOF)) {
       val regTok = expect(TokenType.IDENT, "E217", "thiếu tên thanh ghi trong #sdbin:")
-      if (regTok.lexeme !in VALID_REGISTERS) {
-        err("E217", regTok, "tên thanh ghi không hợp lệ '${regTok.lexeme}' (chỉ hỗ trợ 0Ax, 0Bx, 0Cx, 0Dx)")
+      if (!SdRegisterNames.isValid(regTok.lexeme)) {
+        err("E217", regTok, "tên thanh ghi không hợp lệ '${regTok.lexeme}' (dùng 0Ax–0Dx, 0Tenx hoặc name_xN như work_x1)")
       }
       expect(TokenType.LBRACKET, "E216", "thiếu '[' sau tên thanh ghi ${regTok.lexeme}")
       val valExpr = parseExpr()
       expect(TokenType.RBRACKET, "E216", "thiếu ']' đóng dữ liệu thanh ghi")
       loads.add(Stmt.RegLoadStmt(regTok.lexeme, valExpr, SourcePos(regTok.line, regTok.col, fileName)))
-      if (loads.size > 4) {
-        err("E221", regTok, "một lệnh nạp quá 4 thanh ghi cùng lúc")
+      if (loads.size > MAX_REGISTERS_PER_BLOCK) {
+        err("E221", regTok, "một khối nạp vượt quá $MAX_REGISTERS_PER_BLOCK thanh ghi")
       }
       match(TokenType.COMMA)
     }
@@ -1596,12 +1634,12 @@ class SdParser(
     val regs = mutableListOf<String>()
     while (!check(TokenType.RBRACE) && !check(TokenType.EOF)) {
       val rTok = expect(TokenType.IDENT, "E217")
-      if (rTok.lexeme !in VALID_REGISTERS) {
-        err("E217", rTok, "tên thanh ghi không hợp lệ '${rTok.lexeme}'")
+      if (!SdRegisterNames.isValid(rTok.lexeme)) {
+        err("E217", rTok, "tên thanh ghi không hợp lệ '${rTok.lexeme}' (dùng 0Ax–0Dx, 0Tenx hoặc name_xN như work_x1)")
       }
       regs.add(rTok.lexeme)
-      if (regs.size > 4) {
-        err("E221", rTok, "một lệnh nx{ } vượt quá 4 thanh ghi")
+      if (regs.size > MAX_REGISTERS_PER_BLOCK) {
+        err("E221", rTok, "một lệnh nx{ } vượt quá $MAX_REGISTERS_PER_BLOCK thanh ghi")
       }
       if (!match(TokenType.COMMA) && !match(TokenType.QUOTE_SEP)) break
     }
@@ -1855,12 +1893,12 @@ class SdParser(
         return Expr.ArrayLit(elements, pos)
       }
       TokenType.IDENT -> {
-        if (t.lexeme in VALID_REGISTERS) {
+        if (SdRegisterNames.isValid(t.lexeme)) {
           advance()
           return Expr.RegExpr(t.lexeme, pos)
         }
         if (t.lexeme.startsWith("0") && t.lexeme.length >= 2 && t.lexeme[1].isLetter()) {
-          err("E217", t, "tên thanh ghi không hợp lệ '${t.lexeme}' (chỉ hỗ trợ 0Ax, 0Bx, 0Cx, 0Dx)")
+          err("E217", t, "tên thanh ghi không hợp lệ '${t.lexeme}' (dùng 0Ax–0Dx, 0Tenx hoặc name_xN như work_x1)")
         }
         // ids(ten).g global variable reference
         if (t.lexeme == "ids" && peek(1).type == TokenType.LPAREN) {

@@ -83,6 +83,7 @@ private val QUICK_SYMBOLS = listOf(
   SymbolSnippet("/d{}", "/d{}", 1),
   SymbolSnippet("//e", "//e"),
   SymbolSnippet("0Ax", "0Ax"),
+  SymbolSnippet("name_xN", "work_x1"),
   SymbolSnippet("{}", "{\n    \n}", 2),
   SymbolSnippet("()", "()", 1),
   SymbolSnippet("[]", "[]", 1),

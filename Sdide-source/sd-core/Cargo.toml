@@ -1,0 +1,8 @@
+[package]
+name = "sdpp-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sdpp_core"
+path = "src/lib.rs"

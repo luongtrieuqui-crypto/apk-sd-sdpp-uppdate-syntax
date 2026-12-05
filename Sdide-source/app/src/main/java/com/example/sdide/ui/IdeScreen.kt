@@ -74,6 +74,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -133,6 +134,7 @@ fun IdeScreen(
   var backendOutput by remember { mutableStateOf("") }
   var showNativeIrDialog by remember { mutableStateOf(false) }
   var showMachineCodeDialog by remember { mutableStateOf(false) }
+  var showSdmStudio by remember { mutableStateOf(false) }
   var showFindReplaceDialog by remember { mutableStateOf(false) }
   var showGoToLineDialog by remember { mutableStateOf(false) }
   var showImportProjectConfirm by remember { mutableStateOf(false) }
@@ -148,6 +150,11 @@ fun IdeScreen(
   val context = LocalContext.current
   val keyboardController = LocalSoftwareKeyboardController.current
   val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+  val keepWorkbenchVisibleForStdin = state.isRunning &&
+    (state.waitingForStdinPrompt != null || state.activeTab == WorkbenchTab.CONSOLE)
+  LaunchedEffect(state.waitingForStdinPrompt) {
+    if (state.waitingForStdinPrompt != null) isWorkbenchExpanded = true
+  }
   val exportProjectLauncher = rememberLauncherForActivityResult(
     ActivityResultContracts.CreateDocument("application/zip"),
   ) { uri ->
@@ -330,6 +337,15 @@ fun IdeScreen(
                 },
               )
               DropdownMenuItem(
+                text = { Text("Máy SdM v11: hợp dịch & mô phỏng") },
+                leadingIcon = { Icon(Icons.Default.Memory, contentDescription = null) },
+                modifier = Modifier.testTag("open_sdm_studio_button"),
+                onClick = {
+                  showSdmStudio = true
+                  showMoreMenu = false
+                },
+              )
+              DropdownMenuItem(
                 text = { Text("Sinh mã máy CPU") },
                 leadingIcon = { Icon(Icons.Default.Memory, contentDescription = null) },
                 modifier = Modifier.testTag("open_machine_code_button"),
@@ -370,7 +386,7 @@ fun IdeScreen(
                 },
               )
               DropdownMenuItem(
-                text = { Text("Xuất backend: C/Rust/Go/Lua/Assembly/Kotlin/C++") },
+                text = { Text("Xuất mã C99") },
                 leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) },
                 onClick = {
                   showBackendDialog = true
@@ -442,6 +458,7 @@ fun IdeScreen(
               onStepOver = vm::debugStepOver,
               onContinue = vm::debugContinue,
               onStop = vm::stopExecution,
+              onInsertRegister = vm::insertCustomRegisterAtCursor,
               modifier = Modifier.weight(0.44f).fillMaxHeight(),
             )
           }
@@ -449,7 +466,13 @@ fun IdeScreen(
           Column(modifier = Modifier.fillMaxSize()) {
             Box(
               modifier = Modifier
-                .weight(if (isWorkbenchExpanded) 0.56f else 1f)
+                .weight(
+                  when {
+                    isImeVisible && keepWorkbenchVisibleForStdin -> 0.3f
+                    isWorkbenchExpanded -> 0.56f
+                    else -> 1f
+                  },
+                )
                 .fillMaxWidth(),
             ) {
               SdCodeEditor(
@@ -489,6 +512,7 @@ fun IdeScreen(
               ) {
                 Text(
                   text = when {
+                    isImeVisible && keepWorkbenchVisibleForStdin -> "Đang nhập dữ liệu cho chương trình • chạm để ẩn bàn phím"
                     isImeVisible -> "Đang nhập mã • chạm để ẩn bàn phím và mở bảng công cụ"
                     isWorkbenchExpanded -> "Thu gọn bảng kết quả"
                     else -> "Mở bảng kết quả / Gỡ lỗi"
@@ -506,8 +530,10 @@ fun IdeScreen(
             }
 
             AnimatedVisibility(
-              visible = isWorkbenchExpanded && !isImeVisible,
-              modifier = Modifier.weight(0.44f).fillMaxWidth(),
+              visible = isWorkbenchExpanded && (!isImeVisible || keepWorkbenchVisibleForStdin),
+              modifier = Modifier
+                .weight(if (isImeVisible && keepWorkbenchVisibleForStdin) 0.7f else 0.44f)
+                .fillMaxWidth(),
             ) {
               WorkbenchPanel(
                 state = state,
@@ -520,6 +546,7 @@ fun IdeScreen(
                 onStepOver = vm::debugStepOver,
                 onContinue = vm::debugContinue,
                 onStop = vm::stopExecution,
+                onInsertRegister = vm::insertCustomRegisterAtCursor,
               )
             }
 
@@ -558,6 +585,8 @@ fun IdeScreen(
   if (state.showCViewer) {
     CTranspilerDialog(
       cCode = state.cSourceCode,
+      exportIssue = state.cExportIssue,
+      foreignSources = state.foreignSources,
       onDismiss = { vm.setCViewerVisible(false) },
     )
   }
@@ -622,6 +651,12 @@ fun IdeScreen(
                   .verticalScroll(rememberScrollState()),
               )
             }
+          } else if (state.cExportIssue != null) {
+            Text(
+              state.cExportIssue,
+              color = MaterialTheme.colorScheme.error,
+              style = MaterialTheme.typography.bodySmall,
+            )
           }
         }
       },
@@ -716,6 +751,10 @@ fun IdeScreen(
         TextButton(onClick = { showMachineCodeDialog = false }) { Text("Đóng") }
       },
     )
+  }
+
+  if (showSdmStudio) {
+    SdMStudioDialog(onDismiss = { showSdmStudio = false })
   }
 
   if (showFindReplaceDialog) {

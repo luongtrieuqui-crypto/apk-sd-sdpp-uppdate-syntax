@@ -1,6 +1,8 @@
 package com.example.sdide.engine
 
 import java.util.Locale
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.math.abs
 import kotlin.math.max
@@ -41,7 +43,6 @@ data class HeapBlockSnapshot(
   val blockId: Int,
   val addressHex: String,
   val sizeSlots: Int,
-  val freed: Boolean,
   val preview: String,
 )
 
@@ -154,7 +155,6 @@ class SdInterpreter(
   private data class HeapBlock(
     val id: Int,
     val slots: MutableList<SdValue>,
-    var freed: Boolean = false,
   ) {
     val addressHex: String get() = "0x${(0x10000L + id * 0x1000L).toString(16).uppercase()}"
   }
@@ -180,6 +180,7 @@ class SdInterpreter(
     val functions: Map<String, FnDecl>,
     val voids: Map<String, VoidDecl>,
     val moduleDeps: Map<String, ModuleEnv>,
+    val foreignLanguages: Set<String>,
   )
 
   private val output = StringBuilder()
@@ -190,12 +191,11 @@ class SdInterpreter(
   private var totalLiveHeapSlots = 0
 
   private val registers = LinkedHashMap<String, SdValue?>().apply {
-    put("0Ax", null)
-    put("0Bx", null)
-    put("0Cx", null)
-    put("0Dx", null)
+    SdRegisterNames.builtIns.forEach { put(it, null) }
   }
   private val aacManagedRegs = HashMap<String, String>() // varName -> regName
+  private val activeScopes = ArrayDeque<RuntimeScope>()
+  private val temporaryRootFrames = ArrayDeque<MutableList<SdValue>>()
 
   private val globalScope = RuntimeScope(null)
   private val callStack = ArrayDeque<RuntimeFrame>()
@@ -234,22 +234,6 @@ class SdInterpreter(
       terminatedByUser = true
     }
 
-    // W302 runtime leak check if unfreed heap blocks remain
-    val leaked = heap.values.filter { !it.freed }
-    if (leaked.isNotEmpty()) {
-      runtimeWarnings.add(
-        SdDiagnostic(
-          code = "W302",
-          phase = 4,
-          line = 1,
-          col = 1,
-          fileName = mainFileName,
-          message = "còn ${leaked.size} vùng nhớ Heap (${leaked.sumOf { it.slots.size }} ô) chưa gọi sta.free khi kết thúc",
-          severity = DiagnosticSeverity.WARNING,
-        )
-      )
-    }
-
     return ExecutionOutcome(
       output = output.toString(),
       exitCode = lastExitCode,
@@ -278,13 +262,21 @@ class SdInterpreter(
     }
     for (fn in program.functions) functions[fn.name] = fn
     for (vd in program.voids) voids[vd.name] = vd
-    return ModuleEnv(structs, functions, voids, deps)
+    return ModuleEnv(
+      structs = structs,
+      functions = functions,
+      voids = voids,
+      moduleDeps = deps,
+      foreignLanguages = program.foreignBlocks.map { it.language.tag }.toSet(),
+    )
   }
 
   private fun executeProgram(program: ProgramNode, env: ModuleEnv) {
     // Evaluate globals
     for (g in program.globals) {
-      val v = if (g.initExpr != null) evalExpr(g.initExpr, globalScope, env) else SdValue.IntVal(0L)
+      val v = withTemporaryRoots {
+        if (g.initExpr != null) evalExpr(g.initExpr, globalScope, env) else SdValue.IntVal(0L)
+      }
       val t = g.type ?: inferRuntimeType(v)
       globalScope.declare(g.name, MutableBox(v, t, isBorrowed = g.isBorrowed))
     }
@@ -309,8 +301,22 @@ class SdInterpreter(
   }
 
   private fun executeStatements(stmts: List<Stmt>, scope: RuntimeScope, env: ModuleEnv) {
-    for (stmt in stmts) {
-      executeStmt(stmt, scope, env)
+    activeScopes.addLast(scope)
+    try {
+      for (stmt in stmts) {
+        withTemporaryRoots { executeStmt(stmt, scope, env) }
+      }
+    } finally {
+      activeScopes.removeLast()
+    }
+  }
+
+  private fun <T> withTemporaryRoots(block: () -> T): T {
+    temporaryRootFrames.addLast(mutableListOf())
+    try {
+      return block()
+    } finally {
+      temporaryRootFrames.removeLast()
     }
   }
 
@@ -521,12 +527,11 @@ class SdInterpreter(
         if (target !is PtrTarget.HeapSlotRef) {
           throw SdRuntimeException(SdDiagnostic("E406", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "sta.free chỉ giải phóng con trỏ hợp lệ từ sta.alloc (không phải null)"))
         }
-        val block = heap[target.blockId]
-          ?: throw SdRuntimeException(SdDiagnostic("E406", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "vùng nhớ Heap không tồn tại"))
-        if (block.freed) {
-          throw SdRuntimeException(SdDiagnostic("E406", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "giải phóng hai lần cùng vùng nhớ Heap (double free)"))
+        if (target.offset != 0) {
+          throw SdRuntimeException(SdDiagnostic("E406", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "sta.free chỉ nhận con trỏ gốc do sta.alloc trả về"))
         }
-        block.freed = true
+        val block = heap.remove(target.blockId)
+          ?: throw SdRuntimeException(SdDiagnostic("E406", 4, stmt.pos.line, stmt.pos.col, stmt.pos.fileName, "vùng nhớ Heap không tồn tại"))
         totalLiveHeapSlots -= block.slots.size
       }
 
@@ -643,9 +648,6 @@ class SdInterpreter(
       is PtrTarget.HeapSlotRef -> {
         val block = heap[target.blockId]
           ?: throw SdRuntimeException(SdDiagnostic("E405", 4, pos.line, pos.col, pos.fileName, "con trỏ Heap không hợp lệ"))
-        if (block.freed) {
-          throw SdRuntimeException(SdDiagnostic("E405", 4, pos.line, pos.col, pos.fileName, "truy cập vùng nhớ Heap đã được giải phóng"))
-        }
         val slot = target.offset + offsetDelta
         if (slot < 0 || slot >= block.slots.size) {
           throw SdRuntimeException(SdDiagnostic("E408", 4, pos.line, pos.col, pos.fileName, "ghi ô nhớ $slot ngoài vùng Heap đã cấp phát (0..${block.slots.size - 1})"))
@@ -668,9 +670,6 @@ class SdInterpreter(
       is PtrTarget.HeapSlotRef -> {
         val block = heap[target.blockId]
           ?: throw SdRuntimeException(SdDiagnostic("E405", 4, pos.line, pos.col, pos.fileName, "con trỏ Heap không hợp lệ"))
-        if (block.freed) {
-          throw SdRuntimeException(SdDiagnostic("E405", 4, pos.line, pos.col, pos.fileName, "đọc vùng nhớ Heap đã giải phóng"))
-        }
         val slot = target.offset + offsetDelta
         if (slot < 0 || slot >= block.slots.size) {
           throw SdRuntimeException(SdDiagnostic("E408", 4, pos.line, pos.col, pos.fileName, "đọc ô nhớ $slot ngoài vùng Heap đã cấp phát (0..${block.slots.size - 1})"))
@@ -682,6 +681,14 @@ class SdInterpreter(
   }
 
   private fun evalExpr(expr: Expr, scope: RuntimeScope, env: ModuleEnv): SdValue {
+    val value = evaluateExpr(expr, scope, env)
+    if (value is SdValue.PtrVal || value is SdValue.ArrayVal || value is SdValue.StructVal) {
+      temporaryRootFrames.lastOrNull()?.add(value)
+    }
+    return value
+  }
+
+  private fun evaluateExpr(expr: Expr, scope: RuntimeScope, env: ModuleEnv): SdValue {
     return when (expr) {
       is Expr.IntLit -> SdValue.IntVal(SdTypeUtils.checkSafeInt(expr.value, expr.pos.line, expr.pos.col, expr.pos.fileName))
       is Expr.FloatLit -> SdValue.FloatVal(expr.value)
@@ -701,7 +708,7 @@ class SdInterpreter(
           ?: throw SdRuntimeException(SdDiagnostic("E301", 4, expr.pos.line, expr.pos.col, expr.pos.fileName, "biến toàn cục '${expr.name}' chưa khai báo"))
       }
       is Expr.RegExpr -> {
-        registers[expr.regName] ?: SdValue.IntVal(0L)
+        registers.getOrPut(expr.regName) { null } ?: SdValue.IntVal(0L)
       }
       is Expr.MemberExpr -> {
         val base = evalExpr(expr.target, scope, env) as? SdValue.StructVal
@@ -836,8 +843,20 @@ class SdInterpreter(
   }
 
   private fun evalCall(call: Expr.CallExpr, scope: RuntimeScope, env: ModuleEnv): SdValue {
-    val args = call.args.map { evalExpr(it, scope, env) }
     val mod = call.module
+    if (mod != null && mod in env.foreignLanguages) {
+      throw SdRuntimeException(
+        SdDiagnostic(
+          "E502",
+          4,
+          call.pos.line,
+          call.pos.col,
+          call.pos.fileName,
+          "hàm ${mod}.${call.name} đã khai báo export nhưng interpreter chưa chạy mã ngoại ngữ; hãy dùng mã nguồn đã sinh với toolchain tương ứng",
+        )
+      )
+    }
+    val args = call.args.map { evalExpr(it, scope, env) }
     if (mod == "sta" && call.name == "alloc") {
       return allocHeap(asInt(args[0], call.pos).toInt(), call.pos)
     }
@@ -911,14 +930,73 @@ class SdInterpreter(
     if (slots <= 0) {
       throw SdRuntimeException(SdDiagnostic("E407", 4, pos.line, pos.col, pos.fileName, "kích thước sta.alloc phải > 0"))
     }
-    if (totalLiveHeapSlots + slots > MAX_HEAP_SLOTS) {
+    if (slots > MAX_HEAP_SLOTS) {
       throw SdRuntimeException(SdDiagnostic("E407", 4, pos.line, pos.col, pos.fileName, "hết bộ nhớ Heap mô phỏng (giới hạn $MAX_HEAP_SLOTS ô)"))
+    }
+    if (totalLiveHeapSlots > MAX_HEAP_SLOTS - slots) {
+      collectHeap()
+    }
+    if (totalLiveHeapSlots > MAX_HEAP_SLOTS - slots) {
+      throw SdRuntimeException(SdDiagnostic("E407", 4, pos.line, pos.col, pos.fileName, "hết bộ nhớ Heap mô phỏng sau khi đã thu gom vùng không còn được tham chiếu (giới hạn $MAX_HEAP_SLOTS ô)"))
     }
     val id = nextHeapId++
     val list = MutableList<SdValue>(slots) { SdValue.IntVal(0L) }
     heap[id] = HeapBlock(id, list)
     totalLiveHeapSlots += slots
     return SdValue.PtrVal(PtrTarget.HeapSlotRef(id, 0))
+  }
+
+  private fun collectHeap(): Int {
+    val pending = ArrayDeque<SdValue>()
+    val visitedBoxes = Collections.newSetFromMap(IdentityHashMap<MutableBox, Boolean>())
+    val visitedAggregates = Collections.newSetFromMap(IdentityHashMap<SdValue, Boolean>())
+    val reachableBlocks = HashSet<Int>()
+
+    fun addRoots(scope: RuntimeScope) {
+      scope.vars.values.forEach { pending.addLast(it.value) }
+    }
+
+    addRoots(globalScope)
+    callStack.forEach { addRoots(it.scope) }
+    activeScopes.forEach { addRoots(it) }
+    registers.values.filterNotNull().forEach { pending.addLast(it) }
+    temporaryRootFrames.forEach { pending.addAll(it) }
+
+    while (pending.isNotEmpty()) {
+      when (val value = pending.removeLast()) {
+        is SdValue.PtrVal -> when (val target = value.target) {
+          is PtrTarget.HeapSlotRef -> {
+            val block = heap[target.blockId]
+            if (block != null && target.offset in block.slots.indices && reachableBlocks.add(target.blockId)) {
+              block.slots.forEach { pending.addLast(it) }
+            }
+          }
+          is PtrTarget.VarRef -> if (visitedBoxes.add(target.box)) {
+            pending.addLast(target.box.value)
+          }
+          is PtrTarget.FixedAddrRef, null -> Unit
+        }
+        is SdValue.ArrayVal -> if (visitedAggregates.add(value)) {
+          value.elements.forEach { pending.addLast(it) }
+        }
+        is SdValue.StructVal -> if (visitedAggregates.add(value)) {
+          value.fields.values.forEach { pending.addLast(it.value) }
+        }
+        is SdValue.IntVal, is SdValue.FloatVal, is SdValue.StrVal, is SdValue.BoolVal, SdValue.UnitVal -> Unit
+      }
+    }
+
+    var reclaimedSlots = 0
+    val iterator = heap.entries.iterator()
+    while (iterator.hasNext()) {
+      val entry = iterator.next()
+      if (entry.key !in reachableBlocks) {
+        reclaimedSlots += entry.value.slots.size
+        totalLiveHeapSlots -= entry.value.slots.size
+        iterator.remove()
+      }
+    }
+    return reclaimedSlots
   }
 
   private fun evalStdCall(mod: String, name: String, args: List<SdValue>, pos: SourcePos): SdValue {
@@ -980,6 +1058,7 @@ class SdInterpreter(
       }
       "mem" -> when (name) {
         "alloc" -> allocHeap(asInt(args[0], pos).toInt(), pos)
+        "collect" -> SdValue.IntVal(collectHeap().toLong())
         "memset" -> {
           val arr = args[0] as? SdValue.ArrayVal
           val fill = args[1]
@@ -1308,7 +1387,7 @@ class SdInterpreter(
     }
     val heapList = heap.values.map { hb ->
       val preview = hb.slots.take(6).joinToString(", ") + if (hb.slots.size > 6) ", ..." else ""
-      HeapBlockSnapshot(hb.id, hb.addressHex, hb.slots.size, hb.freed, preview)
+      HeapBlockSnapshot(hb.id, hb.addressHex, hb.slots.size, preview)
     }
     val regList = registers.entries.map { (name, value) ->
       RegisterSnapshot(
