@@ -25,3 +25,4 @@ dependencyResolutionManagement {
 rootProject.name = "Sd IDE"
 
 include(":app")
+include(":desktop")

@@ -1,0 +1,48 @@
+name: Build Sd IDE for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Sdide-source/desktop/**"
+      - "Sdide-source/app/src/main/java/com/example/sdide/engine/**"
+      - "Sdide-source/app/src/main/java/com/example/sdide/data/CurriculumExamples.kt"
+      - "Sdide-source/app/src/main/java/com/example/sdide/data/SdProjectArchive.kt"
+      - "Sdide-source/gradle/libs.versions.toml"
+      - ".github/workflows/build-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Run desktop tests
+        run: gradle -p Sdide-source/desktop test
+
+      - name: Build installer and portable package
+        run: gradle -p Sdide-source/desktop packageWindows
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sd-IDE-Windows-x64
+          path: |
+            Sdide-source/desktop/build/windows-installer/*.exe
+            Sdide-source/desktop/build/distributions/*.zip
+          if-no-files-found: error

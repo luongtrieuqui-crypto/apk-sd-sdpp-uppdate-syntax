@@ -158,3 +158,12 @@ The separate Rust crate in `sd-core/` provides strict diagnostic gating and a
 bounded safe Heap implementation as an incremental migration foundation. It is
 not yet wired into the Android app or a complete Rust compiler. Run
 `cargo test --manifest-path sd-core/Cargo.toml` to validate it.
+
+## Windows desktop IDE
+
+`desktop/` is a standalone JVM desktop application and shares the platform
+independent engine sources with Android. It can be built and tested without an
+Android SDK. Read [`desktop/README.md`](./desktop/README.md) for Windows
+installer, portable ZIP, file association, Git, terminal, and C toolchain
+details. The Windows installer is unsigned until a publisher code-signing
+certificate is configured.

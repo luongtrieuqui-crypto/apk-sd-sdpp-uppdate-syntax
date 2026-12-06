@@ -22,6 +22,23 @@ The native library is packaged for arm64-v8a, armeabi-v7a, x86, and x86_64.
 The editor also includes automatic indentation, literal find/replace in the
 active file, and validated line navigation.
 
+## Windows desktop
+
+The separate desktop app reuses the Sd/Sd++ parser, interpreter, diagnostics,
+curriculum examples, and SdM/SdM-E virtual machines. It provides a multi-file
+project explorer and editor, command palette, configurable shortcuts, debugger,
+project samples, an integrated command terminal, Git status/diff/history/stage/
+commit actions, and a C99-to-native build action using an installed Clang or
+MinGW-w64 GCC toolchain. Windows setup and portable packages are produced by
+the [Windows build workflow](.github/workflows/build-windows.yml) on a Windows
+runner; the package includes its Java runtime and registers `.sd`, `.sdpp`,
+`.sdall`, `.sdm`, and `.sdme` files.
+
+The installer is currently unsigned because no publisher code-signing
+certificate was supplied. Windows SmartScreen may therefore show an
+unrecognized-publisher warning. See [`Sdide-source/desktop/README.md`](./Sdide-source/desktop/README.md)
+for build and toolchain details.
+
 ## Compiler and source export status
 
 Only C99 is currently exported from the Android IDE. The previous Rust, Go,
